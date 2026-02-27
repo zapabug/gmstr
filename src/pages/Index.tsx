@@ -1,10 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSeoMeta } from '@unhead/react';
 import { useQuery } from '@tanstack/react-query';
-import { type NostrEvent } from '@nostrify/nostrify';
+import { type NostrEvent, type NostrMetadata } from '@nostrify/nostrify';
 import { useNostr } from '@nostrify/react';
+import { nip19 } from 'nostr-tools';
 import { LoginArea } from '@/components/auth/LoginArea';
 import { NoteContent } from '@/components/NoteContent';
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
@@ -12,6 +14,7 @@ import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Slider } from '@/components/ui/slider';
 import { Textarea } from '@/components/ui/textarea';
+import { useAuthor } from '@/hooks/useAuthor';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
 import { useNostrPublish } from '@/hooks/useNostrPublish';
@@ -19,7 +22,7 @@ import { useUploadFile } from '@/hooks/useUploadFile';
 import { useToast } from '@/hooks/useToast';
 import { cn } from '@/lib/utils';
 
-type SentimentLabel = 'Positive' | 'Neutral' | 'Negative';
+type SentimentLabel = 'Euforic' | 'Positive' | 'Neutral' | 'Negative';
 
 type CameraStyle =
   | 'Realistic'
@@ -35,6 +38,54 @@ type DecisionRule = {
   style: CameraStyle;
 };
 
+type SentimentIntensity = 'low' | 'medium' | 'high' | 'max';
+
+type EngagementStats = {
+  zaps: number;
+  zapsCount: number;
+  replies: number;
+  reposts: number;
+  reactions: number;
+};
+
+type SentimentDecision = {
+  label: SentimentLabel;
+  intensity: SentimentIntensity;
+  isHighlight: boolean;
+  engagement: EngagementStats;
+};
+
+type ExportedNote = {
+  content: string;
+  created_at: number;
+  zaps: number;
+  reposts: number;
+  replies: number;
+  emojis: number;
+};
+
+type ExportPayload = {
+  exportedAt: string;
+  myPubkey: string;
+  myLastGmGn: {
+    id: string;
+    created_at: number;
+    content: string;
+    zaps: number;
+    reposts: number;
+    repliesCount: number;
+  } | null;
+  notes: ExportedNote[];
+  summaryStats: {
+    totalZapsAcrossNotes: number;
+    euforicNotesCount: number;
+    highestZaps: number;
+    notesIncluded: number;
+  };
+};
+
+type ScheduledPostType = 'GM' | 'GN';
+
 type VisualPrompt = {
   sentiment: SentimentLabel;
   topic: string;
@@ -44,13 +95,23 @@ type VisualPrompt = {
 
 type SentimentSource = 'global' | 'follows';
 
+type EngagementContext = {
+  zapTotals: Map<string, number>;
+  zapCounts: Map<string, number>;
+  replyCounts: Map<string, number>;
+  repostCounts: Map<string, number>;
+  reactionCounts: Map<string, number>;
+};
+
 type EventBundle = {
   notes: NostrEvent[];
   votes: NostrEvent[];
   source: SentimentSource;
+  context: EngagementContext;
 };
 
 const SENTIMENT_WORDS: Record<SentimentLabel, string[]> = {
+  Euforic: ['euphoric', 'legendary', 'historic', 'explosive'],
   Positive: [
     'love',
     'joy',
@@ -81,7 +142,14 @@ const SENTIMENT_WORDS: Record<SentimentLabel, string[]> = {
   ],
 };
 
+const POSITIVE_EMOJI_THRESHOLD = 6;
+const EUFORIC_ZAP_THRESHOLD = 10000;
+const POSITIVE_ZAP_THRESHOLD = 1000;
+const HIGH_ENGAGEMENT_THRESHOLD = 1000;
+const EUFORIC_ENGAGEMENT_THRESHOLD = 15000;
+
 const SENTIMENT_PALETTES: Record<SentimentLabel, string> = {
+  Euforic: 'Electric gold, neon magenta, and radiant teal with prismatic spark trails',
   Positive: 'Radiant amber, coral, and golden highlights with soft lavender haze',
   Neutral: 'Balanced silver, muted teal, and warm ivory gradients',
   Negative: 'Deep indigo, graphite, and cool cyan shadows with crimson accents',
@@ -89,14 +157,15 @@ const SENTIMENT_PALETTES: Record<SentimentLabel, string> = {
 
 const DECISION_MATRIX: DecisionRule[] = [
   { sentiment: 'Positive', topic: 'art', style: 'Painting' },
-  { sentiment: 'Negative', topic: 'climate change', style: 'Abstract' },
-  { sentiment: 'Neutral', topic: 'technology', style: 'Realistic' },
   { sentiment: 'Positive', topic: 'music', style: 'Cartoon' },
-  { sentiment: 'Negative', topic: 'politics', style: 'Photorealistic' },
+  { sentiment: 'Neutral', topic: 'technology', style: 'Realistic' },
   { sentiment: 'Neutral', topic: 'science', style: '3D' },
+  { sentiment: 'Negative', topic: 'climate change', style: 'Abstract' },
+  { sentiment: 'Negative', topic: 'politics', style: 'Photorealistic' },
 ];
 
 const SENTIMENT_STYLES: Record<SentimentLabel, CameraStyle> = {
+  Euforic: 'Painting',
   Positive: 'Painting',
   Neutral: 'Realistic',
   Negative: 'Abstract',
@@ -111,16 +180,27 @@ const CAMERA_STYLES: CameraStyle[] = [
   '3D',
 ];
 
+const EUFORIC_STYLES: CameraStyle[] = ['Painting', 'Cartoon', '3D'];
+
 const SENTIMENT_BADGE_CLASSES: Record<SentimentLabel, string> = {
+  Euforic: 'bg-fuchsia-500/20 text-fuchsia-600 border-fuchsia-500/30',
   Positive: 'bg-emerald-500/15 text-emerald-600 border-emerald-500/30',
   Neutral: 'bg-slate-500/10 text-slate-600 border-slate-500/20',
   Negative: 'bg-rose-500/15 text-rose-600 border-rose-500/30',
 };
 
 const SENTIMENT_GLOWS: Record<SentimentLabel, string> = {
+  Euforic: 'from-fuchsia-500/50 via-amber-400/30 to-transparent',
   Positive: 'from-amber-400/40 via-rose-400/20 to-transparent',
   Neutral: 'from-sky-400/30 via-slate-200/20 to-transparent',
   Negative: 'from-indigo-500/40 via-cyan-500/20 to-transparent',
+};
+
+const INTENSITY_LABELS: Record<SentimentIntensity, string> = {
+  low: 'Low intensity',
+  medium: 'Moderate intensity',
+  high: 'High intensity',
+  max: 'Maximum intensity',
 };
 
 function normalizeTopic(value: string) {
@@ -144,7 +224,7 @@ function extractTopics(event: NostrEvent) {
   return Array.from(topics);
 }
 
-function analyzeSentiment(text: string): SentimentResult {
+function analyzeSentiment(text: string): SentimentLabel {
   const content = text.toLowerCase();
   const positiveMatches = SENTIMENT_WORDS.Positive.filter((word) =>
     content.includes(word)
@@ -158,16 +238,241 @@ function analyzeSentiment(text: string): SentimentResult {
 
   const score = positiveMatches - negativeMatches;
   const total = Math.max(1, positiveMatches + negativeMatches + neutralMatches);
-  const confidence = Math.min(0.95, Math.max(0.45, Math.abs(score) / total + 0.35));
+  const normalizedScore = score / total;
 
-  if (score > 1) {
-    return { label: 'Positive', score, confidence };
+  if (normalizedScore > 0.3) {
+    return 'Positive';
   }
-  if (score < -1) {
-    return { label: 'Negative', score, confidence };
+  if (normalizedScore < -0.3) {
+    return 'Negative';
   }
 
-  return { label: 'Neutral', score, confidence };
+  return 'Neutral';
+}
+
+const GM_PATTERNS = ['gm', 'gn', 'gm gm', 'good morning', 'good night'];
+const MEDIA_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.mp4', '.mov'];
+const NEGATIVE_DOMAINS = ['substack.com', 'x.com', 'twitter.com'];
+const GM_MESSAGE = 'gm';
+const GN_MESSAGE = 'gn';
+
+function hasMedia(content: string) {
+  const lower = content.toLowerCase();
+  return MEDIA_EXTENSIONS.some((ext) => lower.includes(ext));
+}
+
+function containsGreeting(content: string) {
+  const lower = content.toLowerCase();
+  return GM_PATTERNS.some((pattern) => lower.includes(pattern));
+}
+
+function containsLinks(content: string) {
+  return /https?:\/\//.test(content);
+}
+
+function isHeavyPromo(content: string) {
+  const lower = content.toLowerCase();
+  return NEGATIVE_DOMAINS.some((domain) => lower.includes(domain));
+}
+
+function countEmojis(content: string) {
+  const matches = content.match(/\p{Extended_Pictographic}/gu);
+  return matches ? matches.length : 0;
+}
+
+function isMostlyLinks(content: string) {
+  const words = content.split(/\s+/).filter(Boolean);
+  const links = words.filter((word) => word.startsWith('http')).length;
+  return words.length > 0 && links / words.length > 0.5;
+}
+
+function isHeavyRepost(event: NostrEvent, engagement: EngagementStats) {
+  const hasOriginalContent = event.content.trim().length > 40;
+  return engagement.reposts >= 3 && !hasOriginalContent;
+}
+
+function parseZapRequestAmount(description: string) {
+  try {
+    const parsed = JSON.parse(description) as { tags?: string[][] };
+    const amountTag = parsed.tags?.find(([name]) => name === 'amount')?.[1];
+    const amount = amountTag ? Number.parseInt(amountTag, 10) : 0;
+    return Number.isNaN(amount) ? 0 : amount;
+  } catch {
+    return 0;
+  }
+}
+
+function shortenNpub(npub: string) {
+  return `${npub.slice(0, 12)}...${npub.slice(-4)}`;
+}
+
+function canExportNotes(notes: NostrEvent[]) {
+  return notes.length > 0;
+}
+
+function resolveDisplayName(metadata?: NostrMetadata, pubkey?: string) {
+  const name = metadata?.name || metadata?.display_name || metadata?.username;
+  if (name) return name;
+  if (!pubkey) return 'nostr user';
+  const npub = nip19.npubEncode(pubkey);
+  return shortenNpub(npub);
+}
+
+function getAuthorFallback(pubkey: string) {
+  return shortenNpub(nip19.npubEncode(pubkey));
+}
+
+function buildExportNotes(notes: NostrEvent[], context: EngagementContext) {
+  return notes
+    .map((event) => {
+      const engagement = computeEngagementStats(event, context);
+      return { event, engagement };
+    })
+    .sort((a, b) => b.engagement.zaps - a.engagement.zaps);
+}
+
+function scoreNote(engagement: EngagementStats) {
+  return (
+    engagement.zaps * 1.5 +
+    engagement.zapsCount * 25 +
+    engagement.replies * 12 +
+    engagement.reposts * 10 +
+    engagement.reactions * 5
+  );
+}
+
+function formatLocalTime(date: Date, timeZone: string) {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone,
+    }).format(date);
+  } catch {
+    return date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+  }
+}
+
+function getLocalDateKey(date: Date, timeZone: string) {
+  try {
+    return date.toLocaleDateString('en-CA', { timeZone });
+  } catch {
+    return date.toLocaleDateString('en-CA');
+  }
+}
+
+function computeNextSchedule(
+  timeZone: string,
+  gmTime: string,
+  gnTime: string,
+  scheduledType: ScheduledPostType
+) {
+  const now = new Date();
+  let nowInZone = now;
+
+  try {
+    nowInZone = new Date(
+      now.toLocaleString('en-US', {
+        timeZone,
+      })
+    );
+  } catch {
+    nowInZone = now;
+  }
+
+  const [gmHour, gmMinute] = gmTime.split(':').map(Number);
+  const [gnHour, gnMinute] = gnTime.split(':').map(Number);
+
+  const targetTime =
+    scheduledType === 'GM'
+      ? { hour: gmHour, minute: gmMinute }
+      : { hour: gnHour, minute: gnMinute };
+
+  const next = new Date(nowInZone);
+  next.setSeconds(0, 0);
+  next.setHours(targetTime.hour, targetTime.minute, 0, 0);
+
+  if (next <= nowInZone) {
+    next.setDate(next.getDate() + 1);
+  }
+
+  return {
+    nextRun: next,
+    nextRunLocal: formatLocalTime(next, timeZone),
+  };
+}
+
+function sanitizeContent(content: string) {
+  if (content.length <= 600) return content;
+  return `${content.slice(0, 600)}…`;
+}
+
+function isGmGn(content: string) {
+  const lower = content.toLowerCase();
+  return GM_PATTERNS.some((pattern) => lower.includes(pattern));
+}
+
+function computeEngagementStats(event: NostrEvent, context: EngagementContext): EngagementStats {
+  const zaps = context.zapTotals.get(event.id) ?? 0;
+  const zapsCount = context.zapCounts.get(event.id) ?? 0;
+  const replies = context.replyCounts.get(event.id) ?? 0;
+  const reposts = context.repostCounts.get(event.id) ?? 0;
+  const reactions = context.reactionCounts.get(event.id) ?? 0;
+
+  return { zaps, zapsCount, replies, reposts, reactions };
+}
+
+function determineSentimentDecision(
+  event: NostrEvent,
+  context: EngagementContext
+): SentimentDecision {
+  const engagement = computeEngagementStats(event, context);
+  const totalEngagement =
+    engagement.zaps + engagement.replies + engagement.reposts + engagement.reactions;
+
+  if (
+    engagement.zaps >= EUFORIC_ZAP_THRESHOLD ||
+    totalEngagement >= EUFORIC_ENGAGEMENT_THRESHOLD ||
+    engagement.zapsCount >= 50
+  ) {
+    return { label: 'Euforic', intensity: 'max', isHighlight: true, engagement };
+  }
+
+  if (engagement.zaps >= POSITIVE_ZAP_THRESHOLD || totalEngagement >= HIGH_ENGAGEMENT_THRESHOLD) {
+    return {
+      label: 'Positive',
+      intensity: 'high',
+      isHighlight: engagement.zaps >= POSITIVE_ZAP_THRESHOLD * 3 || engagement.zapsCount >= 20,
+      engagement,
+    };
+  }
+
+  const content = event.content;
+  if (containsGreeting(content) || hasMedia(content) || countEmojis(content) >= POSITIVE_EMOJI_THRESHOLD) {
+    return { label: 'Positive', intensity: 'high', isHighlight: false, engagement };
+  }
+
+  if (containsGreeting(content) && engagement.reactions >= 5) {
+    return { label: 'Positive', intensity: 'high', isHighlight: false, engagement };
+  }
+
+  if (
+    (containsLinks(content) && !hasMedia(content)) ||
+    isHeavyPromo(content) ||
+    isMostlyLinks(content) ||
+    isHeavyRepost(event, engagement)
+  ) {
+    return { label: 'Negative', intensity: 'low', isHighlight: false, engagement };
+  }
+
+  const base = analyzeSentiment(content);
+  return {
+    label: base,
+    intensity: base === 'Negative' ? 'low' : 'medium',
+    isHighlight: false,
+    engagement,
+  };
 }
 
 function pickCameraStyle(
@@ -177,6 +482,10 @@ function pickCameraStyle(
   override: CameraStyle | 'auto'
 ): CameraStyle {
   if (override !== 'auto') return override;
+
+  if (sentiment === 'Euforic') {
+    return EUFORIC_STYLES[Math.floor(Math.random() * EUFORIC_STYLES.length)] ?? 'Painting';
+  }
 
   const normalizedTopic = normalizeTopic(topic);
   const rule = DECISION_MATRIX.find(
@@ -192,6 +501,7 @@ function pickCameraStyle(
 
 function buildPrompt({ sentiment, topic, style, palette }: VisualPrompt) {
   const descriptors: Record<SentimentLabel, string> = {
+    Euforic: 'euphoric, vibrant, and celebratory',
     Positive: 'uplifting, luminous, and hopeful',
     Neutral: 'balanced, analytical, and serene',
     Negative: 'moody, intense, and reflective',
@@ -224,13 +534,29 @@ const Index = () => {
   const [imageUrl, setImageUrl] = useState('');
   const [imageTags, setImageTags] = useState<string[][]>([]);
   const [isSubmittingVote, setIsSubmittingVote] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [timeZone, setTimeZone] = useLocalStorage(
+    'visual:timezone',
+    Intl.DateTimeFormat().resolvedOptions().timeZone
+  );
+  const [gmTime, setGmTime] = useLocalStorage('visual:gm-time', '07:30');
+  const [gnTime, setGnTime] = useLocalStorage('visual:gn-time', '22:30');
+  const [scheduledType, setScheduledType] = useLocalStorage<ScheduledPostType>(
+    'visual:schedule-type',
+    'GM'
+  );
+  const [isSchedulingActive, setIsSchedulingActive] = useLocalStorage(
+    'visual:schedule-active',
+    false
+  );
+  const [nextRun, setNextRun] = useState<string>('');
+  const [lastScheduleToast, setLastScheduleToast] = useState<number>(0);
 
   const { data, isLoading, isFetching, refetch } = useQuery<EventBundle>({
     queryKey: ['nostr-visual-feed', windowSize, user?.pubkey],
     queryFn: async () => {
-      const baseFilters = [{ kinds: [1], limit: windowSize }];
       let source: SentimentSource = 'global';
-      let notes = await nostr.query(baseFilters);
+      let notes = await nostr.query([{ kinds: [1], limit: windowSize }]);
 
       if (user) {
         const follows = await nostr.query([
@@ -249,11 +575,65 @@ const Index = () => {
         }
       }
 
+      const noteIds = notes.map((event) => event.id);
+
+      const engagementEvents = noteIds.length
+        ? await nostr.query([
+            { kinds: [9735], '#e': noteIds, limit: 400 },
+            { kinds: [6, 16], '#e': noteIds, limit: 400 },
+            { kinds: [7], '#e': noteIds, limit: 400 },
+            { kinds: [1], '#e': noteIds, limit: 400 },
+          ])
+        : [];
+
+      const context: EngagementContext = {
+        zapTotals: new Map(),
+        zapCounts: new Map(),
+        replyCounts: new Map(),
+        repostCounts: new Map(),
+        reactionCounts: new Map(),
+      };
+
+      engagementEvents.forEach((event) => {
+        const relatedId = event.tags.find(([name]) => name === 'e')?.[1];
+        if (!relatedId) return;
+
+        if (event.kind === 9735) {
+          const amountTag = event.tags.find(([name]) => name === 'amount')?.[1];
+          const descriptionTag = event.tags.find(([name]) => name === 'description')?.[1];
+          const amount = amountTag
+            ? Number.parseInt(amountTag, 10) / 1000
+            : descriptionTag
+            ? parseZapRequestAmount(descriptionTag) / 1000
+            : 0;
+          context.zapTotals.set(
+            relatedId,
+            (context.zapTotals.get(relatedId) ?? 0) + (Number.isNaN(amount) ? 0 : amount)
+          );
+          context.zapCounts.set(relatedId, (context.zapCounts.get(relatedId) ?? 0) + 1);
+        }
+
+        if (event.kind === 6 || event.kind === 16) {
+          context.repostCounts.set(relatedId, (context.repostCounts.get(relatedId) ?? 0) + 1);
+        }
+
+        if (event.kind === 7) {
+          context.reactionCounts.set(
+            relatedId,
+            (context.reactionCounts.get(relatedId) ?? 0) + 1
+          );
+        }
+
+        if (event.kind === 1) {
+          context.replyCounts.set(relatedId, (context.replyCounts.get(relatedId) ?? 0) + 1);
+        }
+      });
+
       const voteEvents = await nostr.query([
         { kinds: [1], '#t': ['style-vote'], limit: 200 },
       ]);
 
-      return { notes, votes: voteEvents, source };
+      return { notes, votes: voteEvents, source, context };
     },
     staleTime: 12000,
     refetchInterval: 22000,
@@ -265,26 +645,50 @@ const Index = () => {
 
   const analysis = useMemo(() => {
     const notes = sortedNotes.filter((event) => event.content.trim().length > 0);
-    const sentimentResults = notes.map((event) => analyzeSentiment(event.content));
-    const totalScore = sentimentResults.reduce((sum, item) => sum + item.score, 0);
-    const averageScore = totalScore / Math.max(1, sentimentResults.length);
+    const context = data?.context ?? {
+      zapTotals: new Map(),
+      zapCounts: new Map(),
+      replyCounts: new Map(),
+      repostCounts: new Map(),
+      reactionCounts: new Map(),
+    };
+
+    const decisions = notes.map((event) => determineSentimentDecision(event, context));
+
+    const engagementSummary = decisions.reduce<EngagementStats>(
+      (acc, decision) => ({
+        zaps: acc.zaps + decision.engagement.zaps,
+        zapsCount: acc.zapsCount + decision.engagement.zapsCount,
+        replies: acc.replies + decision.engagement.replies,
+        reposts: acc.reposts + decision.engagement.reposts,
+        reactions: acc.reactions + decision.engagement.reactions,
+      }),
+      { zaps: 0, zapsCount: 0, replies: 0, reposts: 0, reactions: 0 }
+    );
 
     const counts: Record<SentimentLabel, number> = {
+      Euforic: 0,
       Positive: 0,
       Neutral: 0,
       Negative: 0,
     };
 
-    sentimentResults.forEach((item) => {
+    decisions.forEach((item) => {
       counts[item.label] += 1;
     });
 
     const leadingSentiment: SentimentLabel =
-      counts.Positive >= counts.Negative && counts.Positive >= counts.Neutral
+      counts.Euforic > 0
+        ? 'Euforic'
+        : counts.Positive >= counts.Negative && counts.Positive >= counts.Neutral
         ? 'Positive'
         : counts.Negative >= counts.Neutral
         ? 'Negative'
         : 'Neutral';
+
+    const totalScore =
+      counts.Euforic * 2 + counts.Positive - counts.Negative - counts.Neutral * 0.2;
+    const averageScore = totalScore / Math.max(1, decisions.length);
 
     const topicCounter = new Map<string, number>();
     notes.forEach((event) => {
@@ -305,9 +709,12 @@ const Index = () => {
     const style = pickCameraStyle(leadingSentiment, primaryTopic, styleBias, styleOverride);
     const palette = SENTIMENT_PALETTES[leadingSentiment];
 
+    const highlightCount = decisions.filter((decision) => decision.isHighlight).length;
+    const highlightSample = decisions.find((decision) => decision.isHighlight)?.engagement;
+
     return {
       notes,
-      sentimentResults,
+      decisions,
       leadingSentiment,
       averageScore,
       counts,
@@ -315,9 +722,13 @@ const Index = () => {
       primaryTopic,
       style,
       palette,
+      highlightCount,
+      highlightSample,
+      engagementSummary,
       source: data?.source ?? 'global',
+      context,
     };
-  }, [sortedNotes, focusTopic, styleBias, styleOverride, data?.source]);
+  }, [sortedNotes, focusTopic, styleBias, styleOverride, data?.source, data?.context]);
 
   const voteStats = useMemo(() => {
     const voteCounts = new Map<CameraStyle, number>();
@@ -354,12 +765,20 @@ const Index = () => {
     const style = analysis.style;
     const palette = analysis.palette;
     const basePrompt = buildPrompt({ sentiment, topic, style, palette });
+    const intensityHint =
+      sentiment === 'Euforic'
+        ? 'Elevate with bold glow, cinematic bloom, and celebratory energy.'
+        : sentiment === 'Positive'
+        ? 'Use warm light, soft gradients, and uplifting motion.'
+        : sentiment === 'Negative'
+        ? 'Emphasize contrast, desaturation, and fractured textures.'
+        : 'Keep it balanced with clean lines and documentary calm.';
 
     if (!promptNotes.trim()) {
-      return basePrompt;
+      return `${basePrompt} ${intensityHint}`;
     }
 
-    return `${basePrompt} ${promptNotes.trim()}`;
+    return `${basePrompt} ${intensityHint} ${promptNotes.trim()}`;
   }, [analysis, promptNotes]);
 
   const handleUpload = async (file: File) => {
@@ -383,7 +802,7 @@ const Index = () => {
     }
   };
 
-  const handlePublish = async () => {
+  const handlePublish = useCallback(async () => {
     if (!user) {
       toast({
         title: 'Login required',
@@ -410,7 +829,8 @@ const Index = () => {
         ...imageTags,
       ];
 
-      const content = `${prompt}\n\n${imageUrl}`;
+      const message = scheduledType === 'GN' ? GN_MESSAGE : GM_MESSAGE;
+      const content = `${message}\n\n${imageUrl}`;
 
       await publishEvent({
         kind: 1,
@@ -428,7 +848,7 @@ const Index = () => {
         description: error instanceof Error ? error.message : 'Publish failed.',
       });
     }
-  };
+  }, [analysis.leadingSentiment, analysis.primaryTopic, analysis.style, imageTags, imageUrl, publishEvent, scheduledType, toast, user]);
 
   const handleVote = async (style: CameraStyle) => {
     if (!user) {
@@ -465,6 +885,144 @@ const Index = () => {
     }
   };
 
+  useEffect(() => {
+    const { nextRun: next, nextRunLocal } = computeNextSchedule(
+      timeZone,
+      gmTime,
+      gnTime,
+      scheduledType
+    );
+    setNextRun(`${nextRunLocal} ${timeZone}`);
+  }, [timeZone, gmTime, gnTime, scheduledType]);
+
+  useEffect(() => {
+    if (!isSchedulingActive) return;
+    if (!user) return;
+
+    const timer = setInterval(() => {
+      const { nextRun } = computeNextSchedule(timeZone, gmTime, gnTime, scheduledType);
+      const now = new Date();
+      const diff = nextRun.getTime() - now.getTime();
+
+      if (diff <= 60000 && Date.now() - lastScheduleToast > 120000) {
+        toast({
+          title: 'Schedule armed',
+          description: `Auto-post will trigger around ${formatLocalTime(nextRun, timeZone)}.`,
+        });
+        setLastScheduleToast(Date.now());
+      }
+    }, 30000);
+
+    return () => clearInterval(timer);
+  }, [isSchedulingActive, user, timeZone, gmTime, gnTime, scheduledType, lastScheduleToast, toast]);
+
+  useEffect(() => {
+    if (!isSchedulingActive) return;
+    if (!user) return;
+    if (!imageUrl) return;
+
+    const timer = setInterval(() => {
+      const { nextRun } = computeNextSchedule(timeZone, gmTime, gnTime, scheduledType);
+      const now = new Date();
+      const diff = nextRun.getTime() - now.getTime();
+
+      if (diff > 0 || diff < -60000) return;
+
+      const todayKey = getLocalDateKey(now, timeZone);
+      const lastKey = localStorage.getItem('visual:last-schedule-post');
+      if (lastKey === `${todayKey}-${scheduledType}`) return;
+
+      handlePublish();
+      localStorage.setItem('visual:last-schedule-post', `${todayKey}-${scheduledType}`);
+    }, 20000);
+
+    return () => clearInterval(timer);
+  }, [isSchedulingActive, user, imageUrl, timeZone, gmTime, gnTime, scheduledType, handlePublish]);
+
+  const handleExport = () => {
+    if (isExporting) return;
+    if (!canExportNotes(analysis.notes)) {
+      toast({
+        title: 'No notes available',
+        description: 'Wait for the relay sync to gather notes before exporting.',
+      });
+      return;
+    }
+
+    setIsExporting(true);
+
+    const notes = analysis.notes;
+    const context = data?.context ?? {
+      zapTotals: new Map(),
+      zapCounts: new Map(),
+      replyCounts: new Map(),
+      repostCounts: new Map(),
+      reactionCounts: new Map(),
+    };
+
+    const rankedNotes = buildExportNotes(notes, context)
+      .map((item) => ({
+        ...item,
+        score: scoreNote(item.engagement),
+      }))
+      .sort((a, b) => b.score - a.score);
+
+    const limitedNotes = rankedNotes.slice(0, 90);
+    const exportedNotes: ExportedNote[] = limitedNotes.map(({ event, engagement }) => ({
+      content: sanitizeContent(event.content),
+      created_at: event.created_at,
+      zaps: engagement.zaps,
+      reposts: engagement.reposts,
+      replies: engagement.replies,
+      emojis: countEmojis(event.content),
+    }));
+
+    const myPubkey = user ? nip19.npubEncode(user.pubkey) : '';
+    const myLastGmGn = user
+      ? rankedNotes
+          .filter(({ event }) => event.pubkey === user.pubkey && isGmGn(event.content))
+          .sort((a, b) => b.event.created_at - a.event.created_at)[0]
+      : null;
+
+    const payload: ExportPayload = {
+      exportedAt: new Date().toISOString(),
+      myPubkey,
+      myLastGmGn: myLastGmGn
+        ? {
+            id: myLastGmGn.event.id,
+            created_at: myLastGmGn.event.created_at,
+            content: sanitizeContent(myLastGmGn.event.content),
+            zaps: myLastGmGn.engagement.zaps,
+            reposts: myLastGmGn.engagement.reposts,
+            repliesCount: myLastGmGn.engagement.replies,
+          }
+        : null,
+      notes: exportedNotes,
+      summaryStats: {
+        totalZapsAcrossNotes: exportedNotes.reduce((sum, note) => sum + note.zaps, 0),
+        euforicNotesCount: analysis.decisions.filter((decision) => decision.label === 'Euforic')
+          .length,
+        highestZaps: exportedNotes[0]?.zaps ?? 0,
+        notesIncluded: exportedNotes.length,
+      },
+    };
+
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `gm-gn-context-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+
+    toast({
+      title: 'JSON exported',
+      description: 'Ready for your local model.',
+    });
+
+    setIsExporting(false);
+  };
+
   return (
     <div className="min-h-screen bg-background text-foreground">
       <header className="relative isolate overflow-hidden border-b border-border/50">
@@ -485,10 +1043,9 @@ const Index = () => {
               </div>
             </div>
             <div className="flex items-center gap-4">
-                <Badge className="border border-emerald-500/30 bg-emerald-500/10 text-emerald-600">
-                  {analysis.source === 'follows' ? 'Following sentiment' : 'Global sentiment'}
-                </Badge>
-
+              <Badge className="border border-emerald-500/30 bg-emerald-500/10 text-emerald-600">
+                {analysis.source === 'follows' ? 'Following sentiment' : 'Global sentiment'}
+              </Badge>
               <LoginArea className="max-w-60" />
             </div>
           </div>
@@ -511,12 +1068,23 @@ const Index = () => {
                 <Button variant="outline" onClick={() => setFocusTopic('')}>
                   Clear topic focus
                 </Button>
+                <Button variant="secondary" onClick={handleExport} disabled={isExporting}>
+                  {isExporting ? 'Exporting…' : 'Export JSON for Local LLM'}
+                </Button>
               </div>
+
               <div className="flex flex-wrap gap-4 text-sm text-muted-foreground">
                 <span>Window: {windowSize} events</span>
                 <span>Sentiment score: {analysis.averageScore.toFixed(2)}</span>
                 <span>Topic focus: {analysis.primaryTopic}</span>
                 <span>Signal source: {analysis.source === 'follows' ? 'Follows' : 'Global'}</span>
+              </div>
+              <div className="flex flex-wrap gap-4 text-xs text-muted-foreground">
+                <span>⚡ {analysis.engagementSummary.zaps.toLocaleString()} sats</span>
+                <span>⚡ {analysis.engagementSummary.zapsCount} zaps</span>
+                <span>💬 {analysis.engagementSummary.replies}</span>
+                <span>🔁 {analysis.engagementSummary.reposts}</span>
+                <span>✨ {analysis.engagementSummary.reactions}</span>
               </div>
               <div className="space-y-3">
                 <div className="flex items-center justify-between text-xs uppercase tracking-[0.3em] text-muted-foreground">
@@ -553,6 +1121,30 @@ const Index = () => {
                   <Badge variant="secondary">{analysis.style} style</Badge>
                 </div>
                 <p className="text-sm text-muted-foreground">{analysis.palette}</p>
+                <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+                  <Badge variant="outline">
+                    Highlights: {analysis.highlightCount}
+                  </Badge>
+                  {analysis.highlightSample ? (
+                    <Badge variant="outline">
+                      Lead zap: {analysis.highlightSample.zaps.toLocaleString()} sats
+                    </Badge>
+                  ) : null}
+                  <Badge variant="outline">
+                    Zap threshold: {EUFORIC_ZAP_THRESHOLD.toLocaleString()} sats
+                  </Badge>
+                    <Badge variant="outline">
+                  {INTENSITY_LABELS[
+                    analysis.leadingSentiment === 'Euforic'
+                      ? 'max'
+                      : analysis.leadingSentiment === 'Positive'
+                      ? 'high'
+                      : analysis.leadingSentiment === 'Negative'
+                      ? 'low'
+                      : 'medium'
+                  ]}
+                </Badge>
+                </div>
                 <div className="rounded-2xl border border-border/60 bg-background/70 p-4">
                   <p className="text-xs uppercase tracking-[0.3em] text-muted-foreground">
                     AI prompt preview
@@ -573,14 +1165,14 @@ const Index = () => {
               <CardDescription>Live emotional cadence from Nostr posts</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              {(['Positive', 'Neutral', 'Negative'] as SentimentLabel[]).map((label) => (
+              {(['Euforic', 'Positive', 'Neutral', 'Negative'] as SentimentLabel[]).map((label) => (
                 <div key={label} className="flex items-center justify-between">
                   <span className="text-sm text-muted-foreground">{label}</span>
                   <span className="text-lg font-semibold">{analysis.counts[label]}</span>
                 </div>
               ))}
               <div className="rounded-2xl border border-border/60 bg-muted/40 p-4 text-sm text-muted-foreground">
-                Confidence band is estimated from keyword density and signal strength.
+                Engagement-weighted sentiment blends zaps, replies, reposts, and reactions.
               </div>
             </CardContent>
           </Card>
@@ -694,8 +1286,10 @@ const Index = () => {
 
           <Card className="border-border/60">
             <CardHeader>
-              <CardTitle>Realtime event stream</CardTitle>
-              <CardDescription>{sortedNotes.length} live notes tracked</CardDescription>
+              <CardTitle>Top ranked posts</CardTitle>
+              <CardDescription>
+                {analysis.notes.length} notes scored by engagement (zaps dominate)
+              </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               {isLoading ? (
@@ -706,28 +1300,49 @@ const Index = () => {
                 </div>
               ) : (
                 <div className="space-y-4">
-                  {sortedNotes.slice(0, 5).map((event) => {
-                    const sentiment = analyzeSentiment(event.content);
-                    const topics = extractTopics(event);
-                    return (
-                      <div
-                        key={event.id}
-                        className="rounded-2xl border border-border/60 bg-background/70 p-4"
-                      >
-                        <div className="flex flex-wrap items-center gap-2 pb-2">
-                          <Badge className={cn('border', SENTIMENT_BADGE_CLASSES[sentiment.label])}>
-                            {sentiment.label}
-                          </Badge>
-                          {topics.slice(0, 3).map((topic) => (
-                            <Badge key={topic} variant="outline">
-                              {topic}
+                  {buildExportNotes(analysis.notes, analysis.context)
+                    .map((item) => ({
+                      ...item,
+                      score: scoreNote(item.engagement),
+                    }))
+                    .sort((a, b) => b.score - a.score)
+                    .slice(0, 5)
+                    .map(({ event, engagement }) => {
+                      const decision = determineSentimentDecision(event, analysis.context);
+                      const topics = extractTopics(event);
+                      return (
+                        <div
+                          key={event.id}
+                          className={cn(
+                            "rounded-2xl border border-border/60 bg-background/70 p-4",
+                            decision.isHighlight && "shadow-lg shadow-fuchsia-500/10"
+                          )}
+                        >
+                          <AuthorLine pubkey={event.pubkey} />
+                          <div className="flex flex-wrap items-center gap-2 pb-2">
+                            <Badge className={cn('border', SENTIMENT_BADGE_CLASSES[decision.label])}>
+                              {decision.label}
                             </Badge>
-                          ))}
+                            {decision.isHighlight ? (
+                              <Badge variant="secondary">Highlighted</Badge>
+                            ) : null}
+                            {topics.slice(0, 3).map((topic) => (
+                              <Badge key={topic} variant="outline">
+                                {topic}
+                              </Badge>
+                            ))}
+                          </div>
+                          <div className="mb-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
+                            <span>⚡ {engagement.zaps.toLocaleString()} sats</span>
+                            <span>⚡ {engagement.zapsCount} zaps</span>
+                            <span>💬 {engagement.replies}</span>
+                            <span>🔁 {engagement.reposts}</span>
+                            <span>✨ {engagement.reactions}</span>
+                          </div>
+                          <NoteContent event={event} className="text-sm text-foreground/90" />
                         </div>
-                        <NoteContent event={event} className="text-sm text-foreground/90" />
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
                 </div>
               )}
             </CardContent>
@@ -786,6 +1401,58 @@ const Index = () => {
                     onChange={(event) => setImageUrl(event.target.value)}
                     placeholder="https://"
                   />
+                </div>
+              </div>
+              <div className="rounded-2xl border border-border/60 bg-muted/20 p-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm font-medium">Auto-post schedule</p>
+                    <p className="text-xs text-muted-foreground">
+                      Schedule GM/GN to post from this tab while the app is open.
+                    </p>
+                  </div>
+                  <Button
+                    variant={isSchedulingActive ? 'default' : 'outline'}
+                    onClick={() => setIsSchedulingActive((prev) => !prev)}
+                  >
+                    {isSchedulingActive ? 'Active' : 'Inactive'}
+                  </Button>
+                </div>
+                <div className="mt-4 grid gap-3 md:grid-cols-2">
+                  <div className="space-y-2">
+                    <label className="text-sm text-muted-foreground">Timezone</label>
+                    <Input
+                      value={timeZone}
+                      onChange={(event) => setTimeZone(event.target.value)}
+                      placeholder="America/New_York"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <label className="text-sm text-muted-foreground">Post type</label>
+                    <Select
+                      value={scheduledType}
+                      onValueChange={(value) => setScheduledType(value as ScheduledPostType)}
+                    >
+                      <SelectTrigger>
+                        <SelectValue placeholder="GM" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="GM">GM</SelectItem>
+                        <SelectItem value="GN">GN</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-2">
+                    <label className="text-sm text-muted-foreground">GM time</label>
+                    <Input type="time" value={gmTime} onChange={(event) => setGmTime(event.target.value)} />
+                  </div>
+                  <div className="space-y-2">
+                    <label className="text-sm text-muted-foreground">GN time</label>
+                    <Input type="time" value={gnTime} onChange={(event) => setGnTime(event.target.value)} />
+                  </div>
+                </div>
+                <div className="mt-3 text-xs text-muted-foreground">
+                  Next run: {nextRun || 'Calculating…'} · Posts "{scheduledType}"
                 </div>
               </div>
             </CardContent>
@@ -884,5 +1551,26 @@ const Index = () => {
     </div>
   );
 };
+
+function AuthorLine({ pubkey }: { pubkey: string }) {
+  const author = useAuthor(pubkey);
+  const metadata = author.data?.metadata;
+  const displayName = resolveDisplayName(metadata, pubkey);
+  const fallback = getAuthorFallback(pubkey);
+  const avatarUrl = metadata?.picture;
+
+  return (
+    <div className="mb-3 flex items-center gap-3">
+      <Avatar className="h-9 w-9">
+        {avatarUrl ? <AvatarImage src={avatarUrl} alt={displayName} /> : null}
+        <AvatarFallback className="text-xs">◎</AvatarFallback>
+      </Avatar>
+      <div className="text-sm">
+        <div className="font-medium text-foreground">{displayName}</div>
+        <div className="text-xs text-muted-foreground">{fallback}</div>
+      </div>
+    </div>
+  );
+}
 
 export default Index;
