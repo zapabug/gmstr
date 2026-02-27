@@ -180,7 +180,6 @@ const CAMERA_STYLES: CameraStyle[] = [
   '3D',
 ];
 
-const EUFORIC_STYLES: CameraStyle[] = ['Painting', 'Cartoon', '3D'];
 
 const SENTIMENT_BADGE_CLASSES: Record<SentimentLabel, string> = {
   Euforic: 'bg-fuchsia-500/20 text-fuchsia-600 border-fuchsia-500/30',
@@ -334,11 +333,16 @@ function buildExportNotes(notes: NostrEvent[], context: EngagementContext) {
 function scoreNote(engagement: EngagementStats) {
   return (
     engagement.zaps * 1.5 +
-    engagement.zapsCount * 25 +
     engagement.replies * 12 +
-    engagement.reposts * 10 +
-    engagement.reactions * 5
+    engagement.reposts * 10
   );
+}
+
+function compareRank(a: EngagementStats, b: EngagementStats) {
+  if (a.zaps !== b.zaps) return b.zaps - a.zaps;
+  if (a.replies !== b.replies) return b.replies - a.replies;
+  if (a.reposts !== b.reposts) return b.reposts - a.reposts;
+  return b.reactions - a.reactions;
 }
 
 function formatLocalTime(date: Date, timeZone: string) {
@@ -479,13 +483,10 @@ function pickCameraStyle(
   sentiment: SentimentLabel,
   topic: string,
   bias: number,
-  override: CameraStyle | 'auto'
+  override: CameraStyle | 'auto',
+  styleOverrides?: Record<SentimentLabel, CameraStyle>
 ): CameraStyle {
   if (override !== 'auto') return override;
-
-  if (sentiment === 'Euforic') {
-    return EUFORIC_STYLES[Math.floor(Math.random() * EUFORIC_STYLES.length)] ?? 'Painting';
-  }
 
   const normalizedTopic = normalizeTopic(topic);
   const rule = DECISION_MATRIX.find(
@@ -496,7 +497,7 @@ function pickCameraStyle(
     return rule.style;
   }
 
-  return SENTIMENT_STYLES[sentiment];
+  return styleOverrides?.[sentiment] ?? SENTIMENT_STYLES[sentiment];
 }
 
 function buildPrompt({ sentiment, topic, style, palette }: VisualPrompt) {
@@ -529,6 +530,15 @@ const Index = () => {
   const [styleOverride, setStyleOverride] = useLocalStorage<CameraStyle | 'auto'>(
     'visual:style-override',
     'auto'
+  );
+  const [sentimentStyleOverrides] = useLocalStorage<Record<SentimentLabel, CameraStyle>>(
+    'visual:sentiment-style-overrides',
+    {
+      Euforic: 'Painting',
+      Positive: 'Painting',
+      Neutral: 'Realistic',
+      Negative: 'Abstract',
+    }
   );
   const [promptNotes, setPromptNotes] = useState('');
   const [imageUrl, setImageUrl] = useState('');
@@ -706,7 +716,13 @@ const Index = () => {
       ? focusTopic.trim()
       : trendingTopics[0]?.topic || 'community';
 
-    const style = pickCameraStyle(leadingSentiment, primaryTopic, styleBias, styleOverride);
+    const style = pickCameraStyle(
+      leadingSentiment,
+      primaryTopic,
+      styleBias,
+      styleOverride,
+      sentimentStyleOverrides
+    );
     const palette = SENTIMENT_PALETTES[leadingSentiment];
 
     const highlightCount = decisions.filter((decision) => decision.isHighlight).length;
@@ -728,7 +744,7 @@ const Index = () => {
       source: data?.source ?? 'global',
       context,
     };
-  }, [sortedNotes, focusTopic, styleBias, styleOverride, data?.source, data?.context]);
+  }, [sortedNotes, focusTopic, styleBias, styleOverride, sentimentStyleOverrides, data?.source, data?.context]);
 
   const voteStats = useMemo(() => {
     const voteCounts = new Map<CameraStyle, number>();
@@ -965,7 +981,7 @@ const Index = () => {
         ...item,
         score: scoreNote(item.engagement),
       }))
-      .sort((a, b) => b.score - a.score);
+      .sort((a, b) => compareRank(a.engagement, b.engagement));
 
     const limitedNotes = rankedNotes.slice(0, 90);
     const exportedNotes: ExportedNote[] = limitedNotes.map(({ event, engagement }) => ({
@@ -1208,87 +1224,14 @@ const Index = () => {
               />
             </CardContent>
           </Card>
-
-          <Card className="border-border/60">
-            <CardHeader>
-              <CardTitle>Decision matrix</CardTitle>
-              <CardDescription>Sentiment-to-style rules</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {DECISION_MATRIX.map((rule) => (
-                <div
-                  key={`${rule.sentiment}-${rule.topic}`}
-                  className="flex items-center justify-between text-sm"
-                >
-                  <span className="text-muted-foreground">
-                    {rule.sentiment} · {rule.topic}
-                  </span>
-                  <Badge variant="secondary">{rule.style}</Badge>
-                </div>
-              ))}
-              <div className="rounded-2xl border border-border/60 bg-muted/40 p-3 text-xs text-muted-foreground">
-                Add new mappings by publishing tagged votes or refining the logic.
-              </div>
-            </CardContent>
-          </Card>
         </section>
 
-        <section className="grid gap-6 lg:grid-cols-[1.1fr_0.9fr]">
-          <Card className="border-border/60">
-            <CardHeader>
-              <CardTitle>Camera style selector</CardTitle>
-              <CardDescription>Balance decision matrix vs sentiment influence</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-5">
-              <div className="space-y-3">
-                <div className="flex items-center justify-between text-sm text-muted-foreground">
-                  <span>Trend weight</span>
-                  <span>{100 - styleBias}%</span>
-                </div>
-                <Slider
-                  value={[styleBias]}
-                  min={0}
-                  max={100}
-                  step={5}
-                  onValueChange={(value) => setStyleBias(value[0] ?? 50)}
-                />
-              </div>
-              <div className="space-y-2">
-                <label className="text-sm text-muted-foreground">Style override</label>
-                <Select
-                  value={styleOverride}
-                  onValueChange={(value) =>
-                    setStyleOverride(value as CameraStyle | 'auto')
-                  }
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Auto" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">Auto</SelectItem>
-                    {CAMERA_STYLES.map((style) => (
-                      <SelectItem key={style} value={style}>
-                        {style}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="rounded-2xl border border-border/60 bg-background/70 p-4">
-                <p className="text-xs uppercase tracking-[0.3em] text-muted-foreground">
-                  Output style
-                </p>
-                <p className="mt-2 text-2xl font-semibold">{analysis.style}</p>
-                <p className="text-sm text-muted-foreground">{analysis.primaryTopic}</p>
-              </div>
-            </CardContent>
-          </Card>
-
+        <section className="grid gap-6">
           <Card className="border-border/60">
             <CardHeader>
               <CardTitle>Top ranked posts</CardTitle>
               <CardDescription>
-                {analysis.notes.length} notes scored by engagement (zaps dominate)
+                Zaps &gt; comments &gt; reposts. Showing strongest signals first.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -1299,15 +1242,15 @@ const Index = () => {
                   ))}
                 </div>
               ) : (
-                <div className="space-y-4">
+                <div className="grid gap-4 md:grid-cols-2">
                   {buildExportNotes(analysis.notes, analysis.context)
                     .map((item) => ({
                       ...item,
                       score: scoreNote(item.engagement),
                     }))
-                    .sort((a, b) => b.score - a.score)
-                    .slice(0, 5)
-                    .map(({ event, engagement }) => {
+                    .sort((a, b) => compareRank(a.engagement, b.engagement))
+                    .slice(0, 15)
+                    .map(({ event, engagement }, index) => {
                       const decision = determineSentimentDecision(event, analysis.context);
                       const topics = extractTopics(event);
                       return (
@@ -1315,7 +1258,8 @@ const Index = () => {
                           key={event.id}
                           className={cn(
                             "rounded-2xl border border-border/60 bg-background/70 p-4",
-                            decision.isHighlight && "shadow-lg shadow-fuchsia-500/10"
+                            decision.isHighlight && "shadow-lg shadow-fuchsia-500/10",
+                            index >= 6 && "hidden md:block"
                           )}
                         >
                           <AuthorLine pubkey={event.pubkey} />
@@ -1334,10 +1278,8 @@ const Index = () => {
                           </div>
                           <div className="mb-2 flex flex-wrap gap-2 text-xs text-muted-foreground">
                             <span>⚡ {engagement.zaps.toLocaleString()} sats</span>
-                            <span>⚡ {engagement.zapsCount} zaps</span>
                             <span>💬 {engagement.replies}</span>
                             <span>🔁 {engagement.reposts}</span>
-                            <span>✨ {engagement.reactions}</span>
                           </div>
                           <NoteContent event={event} className="text-sm text-foreground/90" />
                         </div>
@@ -1349,7 +1291,7 @@ const Index = () => {
           </Card>
         </section>
 
-        <section className="grid gap-6 lg:grid-cols-[1.2fr_0.8fr]">
+        <section className="grid gap-6">
           <Card className="border-border/60">
             <CardHeader>
               <CardTitle>AI image generation workspace</CardTitle>
@@ -1465,39 +1407,9 @@ const Index = () => {
               </Button>
             </CardFooter>
           </Card>
-
-          <Card className="border-border/60">
-            <CardHeader>
-              <CardTitle>Community feedback</CardTitle>
-              <CardDescription>Vote on camera styles to tune the matrix</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="flex flex-wrap gap-2">
-                {CAMERA_STYLES.map((style) => (
-                  <Button
-                    key={style}
-                    variant="outline"
-                    onClick={() => handleVote(style)}
-                    disabled={isSubmittingVote}
-                  >
-                    Vote {style}
-                  </Button>
-                ))}
-              </div>
-              <div className="space-y-2">
-                <p className="text-sm text-muted-foreground">Live vote tally</p>
-                {voteStats.map((entry) => (
-                  <div key={entry.style} className="flex items-center justify-between text-sm">
-                    <span>{entry.style}</span>
-                    <span className="font-semibold">{entry.count}</span>
-                  </div>
-                ))}
-              </div>
-            </CardContent>
-          </Card>
         </section>
 
-        <section className="grid gap-6 lg:grid-cols-3">
+        <section className="grid gap-6 lg:grid-cols-2">
           <Card className="border-border/60">
             <CardHeader>
               <CardTitle>Pipeline status</CardTitle>
@@ -1505,8 +1417,7 @@ const Index = () => {
             </CardHeader>
             <CardContent className="space-y-3 text-sm text-muted-foreground">
               <p>✓ Nostr event listener (kind 1)</p>
-              <p>✓ Sentiment analysis + trend extraction</p>
-              <p>✓ Decision matrix + style control</p>
+              <p>✓ Engagement-weighted sentiment analysis</p>
               <p>✓ Prompt composer + Nostr publishing</p>
             </CardContent>
           </Card>
@@ -1519,17 +1430,6 @@ const Index = () => {
               <p>• Blossom uploader integrated</p>
               <p>• IPFS/Filecoin support can be added via backend</p>
               <p>• Nostr event tags include sentiment + style</p>
-            </CardContent>
-          </Card>
-          <Card className="border-border/60">
-            <CardHeader>
-              <CardTitle>Scaling roadmap</CardTitle>
-              <CardDescription>Next phases & infrastructure</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3 text-sm text-muted-foreground">
-              <p>• Add GPU-backed inference worker</p>
-              <p>• Integrate trend forecasting + caching</p>
-              <p>• Expand camera styles and prompt packs</p>
             </CardContent>
           </Card>
         </section>
