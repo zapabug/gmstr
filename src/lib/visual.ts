@@ -513,3 +513,201 @@ export function buildPrompt({ sentiment, topic, style, palette }: VisualPrompt) 
 
   return `A ${style.toLowerCase()} scene inspired by ${topic}, ${descriptors[sentiment]} in tone. Palette: ${palette}. Include cinematic lighting, layered depth, and a subtle sense of motion.`;
 }
+
+// ---------------------------------------------------------------------------
+// The engagement mix
+//
+//   most zaps      -> sets the THEME   (what the picture is about)
+//   most comments  -> adds the SUBJECT (the line that says it)
+//   most reposts   -> sets the COLOR   (the palette)
+//
+// It is a mix, not a winner-takes-all: one note can lead two or three of the
+// signals at once, and then it contributes to all of them. The weights live in
+// scoreNote() (zap count 25 > replies 12 > reposts 10 > reactions 5 > sats
+// 1.5) - the ranking in the UI is only the visible half of this; the other
+// half is the synthesis below, which turns that ranking into the three
+// components of the prompt.
+//
+// This was never written down anywhere before 2026-10-22; it is the reason
+// the app and the headless cron now share one implementation.
+// ---------------------------------------------------------------------------
+
+export interface SignalLeader {
+  id: string;
+  pubkey: string;
+  zaps: number;
+  zapsCount: number;
+  replies: number;
+  reposts: number;
+  reactions: number;
+  score: number;
+  sentiment: SentimentLabel;
+  topics: string[];
+  summary: string;
+}
+
+export interface VisualSynthesis {
+  sentiment: SentimentLabel;
+  topic: string;
+  style: CameraStyle;
+  palette: string;
+  /** from the zap leader - what the picture is about */
+  theme: string;
+  /** from the reply leader - the subject line */
+  subject: string;
+  /** from the repost leader - the palette */
+  color: string;
+  /** true when one note leads more than one signal */
+  mixed: boolean;
+  leaders: {
+    theme?: SignalLeader;
+    subject?: SignalLeader;
+    color?: SignalLeader;
+  };
+  ranked: SignalLeader[];
+}
+
+/** A short human phrase for a note: its first topic, else its opening words. */
+export function describeNote(event: VisualEvent): string {
+  const topics = extractTopics(event);
+  if (topics.length) return topics[0];
+
+  const text = event.content
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/\p{Extended_Pictographic}/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return '';
+  const words = text.split(' ').slice(0, 9).join(' ');
+  return words.length < text.length ? `${words}...` : words;
+}
+
+function leaderOf(
+  ranked: SignalLeader[],
+  pick: (l: SignalLeader) => number,
+): SignalLeader | undefined {
+  let best: SignalLeader | undefined;
+  let bestValue = -1;
+  for (const l of ranked) {
+    const v = pick(l);
+    if (v > bestValue) {
+      bestValue = v;
+      best = l;
+    }
+  }
+  return bestValue > 0 ? best : undefined;
+}
+
+/**
+ * Fold the engagement mix into the visual parameters.
+ *
+ * `topic`/`style`/`palette` keep the app's own logic (trending topics +
+ * DECISION_MATRIX + the leading sentiment) and the three mix components are
+ * layered on top, so nothing that used to work stops working.
+ */
+export function synthesizeVisual(
+  notes: VisualEvent[],
+  context: EngagementContext,
+  options: {
+    focusTopic?: string;
+    styleBias?: number;
+    styleOverride?: CameraStyle | 'auto';
+    /** the top-level sentiment, already computed by the caller */
+    sentiment?: SentimentLabel;
+  } = {},
+): VisualSynthesis {
+  const usable = notes.filter((e) => e.content.trim().length > 0);
+
+  const ranked: SignalLeader[] = usable
+    .map((event) => {
+      const engagement = computeEngagementStats(event, context);
+      return {
+        id: event.id,
+        pubkey: event.pubkey,
+        zaps: engagement.zaps,
+        zapsCount: engagement.zapsCount,
+        replies: engagement.replies,
+        reposts: engagement.reposts,
+        reactions: engagement.reactions,
+        score: scoreNote(engagement),
+        sentiment: determineSentimentDecision(event, context).label,
+        topics: extractTopics(event),
+        summary: describeNote(event),
+      };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  // The three signal leaders.
+  const themeLeader = leaderOf(ranked, (l) => l.zaps * 1.5 + l.zapsCount * 25);
+  const subjectLeader = leaderOf(ranked, (l) => l.replies * 12);
+  const colorLeader = leaderOf(ranked, (l) => l.reposts * 10);
+
+  const leaders = {
+    theme: themeLeader,
+    subject: subjectLeader,
+    color: colorLeader,
+  };
+
+  const distinct = new Set(
+    [themeLeader?.id, subjectLeader?.id, colorLeader?.id].filter(Boolean),
+  );
+  const mixed = distinct.size < 3;
+
+  // Topic: an explicit focus wins, then the trending topic, then the theme.
+  const topicCounter = new Map<string, number>();
+  for (const l of ranked) {
+    for (const t of l.topics) topicCounter.set(t, (topicCounter.get(t) ?? 0) + 1);
+  }
+  const trending = [...topicCounter.entries()].sort((a, b) => b[1] - a[1]);
+  const topic =
+    options.focusTopic?.trim() ||
+    trending[0]?.[0] ||
+    themeLeader?.summary ||
+    'community';
+
+  const sentiment: SentimentLabel =
+    options.sentiment ??
+    (ranked[0]?.sentiment ?? 'Neutral');
+
+  const style = pickCameraStyle(
+    sentiment,
+    topic,
+    options.styleBias ?? 45,
+    options.styleOverride ?? 'auto',
+  );
+
+  // Color: the repost leader's mood wins the palette; without a repost
+  // leader the overall sentiment's palette stands.
+  const color = colorLeader
+    ? SENTIMENT_PALETTES[colorLeader.sentiment]
+    : SENTIMENT_PALETTES[sentiment];
+
+  return {
+    sentiment,
+    topic,
+    style,
+    palette: SENTIMENT_PALETTES[sentiment],
+    theme: themeLeader?.summary || topic,
+    subject: subjectLeader?.summary || topic,
+    color,
+    mixed,
+    leaders,
+    ranked,
+  };
+}
+
+/** The image prompt, with the engagement mix woven in. */
+export function buildSynthesisPrompt(s: VisualSynthesis, intensityHint: string): string {
+  const base = buildPrompt({
+    sentiment: s.sentiment,
+    topic: s.topic,
+    style: s.style,
+    palette: s.palette,
+  });
+  const mix: string[] = [];
+  if (s.theme) mix.push(`Theme: ${s.theme}.`);
+  if (s.subject && s.subject !== s.theme) mix.push(`Subject: ${s.subject}.`);
+  if (s.color) mix.push(`Colour the scene in ${s.color}.`);
+  if (s.mixed) mix.push('Blend the dominant signals into one image.');
+  return [base, intensityHint, mix.join(' ')].filter(Boolean).join(' ').trim();
+}

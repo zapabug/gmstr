@@ -25,10 +25,12 @@ import { cn } from '@/lib/utils';
 import {
   analyzeSentiment,
   buildPrompt,
+  buildSynthesisPrompt,
   computeEngagementStats,
   determineSentimentDecision,
   extractTopics,
   pickCameraStyle,
+  synthesizeVisual,
   SENTIMENT_BADGE_CLASSES,
   SENTIMENT_GLOWS,
   SENTIMENT_PALETTES,
@@ -274,12 +276,18 @@ const Index = () => {
       .sort((a, b) => b.count - a.count)
       .slice(0, 6);
 
-    const primaryTopic = focusTopic.trim().length
-      ? focusTopic.trim()
-      : trendingTopics[0]?.topic || 'community';
+    // The engagement mix: zaps -> theme, comments -> subject, reposts ->
+    // colour. Shared with the headless cron (src/lib/visual.ts).
+    const synthesis = synthesizeVisual(notes, context, {
+      focusTopic,
+      styleBias,
+      styleOverride,
+      sentiment: leadingSentiment,
+    });
 
-    const style = pickCameraStyle(leadingSentiment, primaryTopic, styleBias, styleOverride);
-    const palette = SENTIMENT_PALETTES[leadingSentiment];
+    const primaryTopic = synthesis.topic;
+    const style = synthesis.style;
+    const palette = synthesis.palette;
 
     const highlightCount = decisions.filter((decision) => decision.isHighlight).length;
     const highlightSample = decisions.find((decision) => decision.isHighlight)?.engagement;
@@ -297,6 +305,7 @@ const Index = () => {
       highlightCount,
       highlightSample,
       engagementSummary,
+      synthesis,
       source: data?.source ?? 'global',
       context,
     };
@@ -336,7 +345,7 @@ const Index = () => {
     const topic = analysis.primaryTopic;
     const style = analysis.style;
     const palette = analysis.palette;
-    const basePrompt = buildPrompt({ sentiment, topic, style, palette });
+    const basePrompt = buildSynthesisPrompt(analysis.synthesis, '');
     const intensityHint =
       sentiment === 'Euforic'
         ? 'Elevate with bold glow, cinematic bloom, and celebratory energy.'

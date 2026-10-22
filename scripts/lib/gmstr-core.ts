@@ -1,0 +1,435 @@
+/**
+ * Shared core for the gmstr gm/gn cycle.
+ *
+ * Everything the three runs need: the source's web of trust, the notes in the
+ * window, the engagement mix, the state file, the key handling, the upload
+ * and the publish. Kept in one place so the analyst, the prompt builder and
+ * the orchestrator cannot drift apart.
+ */
+
+import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+import { SimplePool, finalizeEvent, getPublicKey, nip19 } from 'nostr-tools';
+import { BlossomUploader } from '@nostrify/nostrify/uploaders';
+
+import {
+  SENTIMENT_PALETTES,
+  determineSentimentDecision,
+  extractTopics,
+  parseZapRequestAmount,
+  synthesizeVisual,
+  type EngagementContext,
+  type SentimentLabel,
+  type VisualEvent,
+} from '../../src/lib/visual';
+
+// ---------------------------------------------------------------------------
+// config
+// ---------------------------------------------------------------------------
+export const DEFAULT_SOURCE = 'npub1mqa4auvfmalgs338999h22tf23upfs70uwyetneq0szquqamu7jqkhlfa7';
+
+export const CONFIG = {
+  sourceNpub: process.env.GMSTR_SOURCE_NPUB ?? DEFAULT_SOURCE,
+  relays: (
+    process.env.GMSTR_RELAYS ??
+    'wss://relay.primal.net,wss://nos.lol,wss://nostr.einundzwanzig.space,wss://relay.damus.io'
+  ).split(','),
+  llmUrl: process.env.LLM_URL ?? 'http://127.0.0.1:8081/v1',
+  llmModel: process.env.LLM_MODEL ?? 'Ministral-3-8B-Instruct-2512-Q4_K_M',
+  confyctl: process.env.CONFYCTL ?? join(homedir(), '.local/bin/confyctl'),
+  dumclawConfig: join(homedir(), '.config/dumclaw/config.toml'),
+  stateFile: process.env.GMSTR_STATE ?? join(homedir(), '.dumclaw/gmstr_state.json'),
+  outputDir: join(homedir(), 'ComfyUI/output'),
+  styleBias: Number(process.env.GMSTR_STYLE_BIAS ?? 45),
+  focusTopic: process.env.GMSTR_FOCUS_TOPIC ?? '',
+  styleOverride: (process.env.GMSTR_STYLE_OVERRIDE ?? 'auto') as
+    | 'auto'
+    | 'Realistic'
+    | 'Cartoon'
+    | 'Abstract'
+    | 'Painting'
+    | 'Photorealistic'
+    | '3D',
+  promptNotes: process.env.GMSTR_PROMPT_NOTES ?? '',
+  followLimit: Number(process.env.GMSTR_FOLLOW_LIMIT ?? 120),
+  maxNotesForLlm: Number(process.env.GMSTR_LLM_NOTES ?? 40),
+  minWindowHours: Number(process.env.GMSTR_MIN_WINDOW_H ?? 2),
+  windowHoursFallback: Number(process.env.GMSTR_WINDOW_HOURS ?? 12),
+  /** 'auto' posts the commentary only when the analyst wrote a good one */
+  commentary: (process.env.GMSTR_COMMENTARY ?? 'auto') as 'auto' | 'always' | 'never',
+  blossomServers: (process.env.BLOSSOM_SERVERS ?? 'https://blossom.primal.net/').split(','),
+};
+
+export function say(msg: string) {
+  console.log(`[gmstr] ${msg}`);
+}
+
+// ---------------------------------------------------------------------------
+// keys - nostr-tools 2.x returns an npub's hex as ASCII bytes and an nsec's
+// key as raw bytes, so handle both shapes.
+// ---------------------------------------------------------------------------
+export function hexOf(npub: string): string {
+  const d = nip19.decode(npub).data as Uint8Array;
+  if (d.length === 32) return Buffer.from(d).toString('hex');
+  if (d.length === 64) return Buffer.from(d).toString('utf8');
+  throw new Error(`unexpected npub payload length ${d.length}`);
+}
+
+export function secretKeyOf(nsec: string): Uint8Array {
+  const d = nip19.decode(nsec).data as Uint8Array;
+  if (d.length === 32) return new Uint8Array(d);
+  if (d.length === 64) {
+    return new Uint8Array(Buffer.from(Buffer.from(d).toString('utf8'), 'hex'));
+  }
+  throw new Error(`unexpected nsec payload length ${d.length}`);
+}
+
+export async function loadSecretKey(): Promise<Uint8Array> {
+  const fromEnv = process.env.GMSTR_PUBLISH_NSEC;
+  if (fromEnv) return secretKeyOf(fromEnv);
+  if (existsSync(CONFIG.dumclawConfig)) {
+    const toml = await readFile(CONFIG.dumclawConfig, 'utf8');
+    const m = toml.match(/^nsec\s*=\s*"([^"]+)"/m);
+    if (m) {
+      say('publishing as the dumclaw agent key');
+      return secretKeyOf(m[1]);
+    }
+  }
+  throw new Error('no nsec: set GMSTR_PUBLISH_NSEC or add nsec to ~/.config/dumclaw/config.toml');
+}
+
+// ---------------------------------------------------------------------------
+// state - "since the last gm/gn post"
+// ---------------------------------------------------------------------------
+export interface GmstrState {
+  [mode: string]: { lastRun: number; lastEventId?: string };
+}
+
+export async function loadState(): Promise<GmstrState> {
+  try {
+    return JSON.parse(await readFile(CONFIG.stateFile, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+export async function saveState(s: GmstrState) {
+  await mkdir(join(homedir(), '.dumclaw'), { recursive: true });
+  await writeFile(CONFIG.stateFile, JSON.stringify(s, null, 2));
+}
+
+// ---------------------------------------------------------------------------
+// relay plumbing
+// ---------------------------------------------------------------------------
+export const pool = new SimplePool();
+
+export async function query(filter: any, ms = 9000): Promise<any[]> {
+  const out: any[] = [];
+  await new Promise<void>((resolve) => {
+    const sub = pool.subscribe(CONFIG.relays, filter, {
+      maxWait: Math.max(1000, ms - 2500),
+      onevent: (e) => out.push(e),
+      oneose: () => {},
+    });
+    setTimeout(() => {
+      sub.close();
+      resolve();
+    }, ms);
+  });
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// the source's web of trust
+// ---------------------------------------------------------------------------
+export async function resolveWebOfTrust(): Promise<string[]> {
+  const sourceHex = hexOf(CONFIG.sourceNpub);
+  say(`source: ${CONFIG.sourceNpub} (${sourceHex.slice(0, 16)}...)`);
+
+  const contacts = await query({ kinds: [3], authors: [sourceHex], limit: 5 });
+  if (!contacts.length) {
+    say('WARNING: no contact list found - falling back to the source only');
+    return [sourceHex];
+  }
+  const latest = contacts.sort((a, b) => b.created_at - a.created_at)[0];
+  const follows = latest.tags
+    .filter((t: string[]) => t[0] === 'p' && t[1])
+    .map((t: string[]) => t[1] as string);
+  const uniq = [...new Set(follows)];
+  say(
+    `web of trust: ${uniq.length} follows (published ${new Date(latest.created_at * 1000)
+      .toISOString()
+      .slice(0, 10)})`,
+  );
+  if (!uniq.includes(sourceHex)) uniq.unshift(sourceHex);
+  return uniq.slice(0, CONFIG.followLimit);
+}
+
+export async function collectNotes(
+  authors: string[],
+  since: number,
+  until: number,
+): Promise<VisualEvent[]> {
+  const out: VisualEvent[] = [];
+  const CHUNK = 100;
+  for (let i = 0; i < authors.length; i += CHUNK) {
+    const slice = authors.slice(i, i + CHUNK);
+    const events = await query(
+      { kinds: [1], authors: slice, since, until, limit: 400 },
+      12000,
+    );
+    for (const e of events) out.push(e as unknown as VisualEvent);
+  }
+  const byId = new Map<string, VisualEvent>();
+  for (const e of out) if (!byId.has(e.id)) byId.set(e.id, e);
+  return [...byId.values()].sort((a, b) => b.created_at - a.created_at);
+}
+
+// ---------------------------------------------------------------------------
+// the engagement mix needs the engagement
+// ---------------------------------------------------------------------------
+export async function buildEngagementContext(noteIds: string[]): Promise<EngagementContext> {
+  const context: EngagementContext = {
+    zapTotals: new Map(),
+    zapCounts: new Map(),
+    replyCounts: new Map(),
+    repostCounts: new Map(),
+    reactionCounts: new Map(),
+  };
+  if (!noteIds.length) return context;
+
+  const CHUNK = 100;
+  const events: any[] = [];
+  for (let i = 0; i < noteIds.length; i += CHUNK) {
+    const slice = noteIds.slice(i, i + CHUNK);
+    events.push(
+      ...(await query({ kinds: [9735], '#e': slice, limit: 400 }, 12000)),
+      ...(await query({ kinds: [6, 16], '#e': slice, limit: 400 }, 12000)),
+      ...(await query({ kinds: [7], '#e': slice, limit: 400 }, 12000)),
+      ...(await query({ kinds: [1], '#e': slice, limit: 400 }, 12000)),
+    );
+  }
+
+  for (const event of events) {
+    const relatedId = event.tags.find(([name]: string[]) => name === 'e')?.[1];
+    if (!relatedId) continue;
+    if (event.kind === 9735) {
+      const amountTag = event.tags.find(([name]: string[]) => name === 'amount')?.[1];
+      const descriptionTag = event.tags.find(([name]: string[]) => name === 'description')?.[1];
+      const amount = amountTag
+        ? Number.parseInt(amountTag, 10) / 1000
+        : descriptionTag
+          ? parseZapRequestAmount(descriptionTag) / 1000
+          : 0;
+      context.zapTotals.set(
+        relatedId,
+        (context.zapTotals.get(relatedId) ?? 0) + (Number.isNaN(amount) ? 0 : amount),
+      );
+      context.zapCounts.set(relatedId, (context.zapCounts.get(relatedId) ?? 0) + 1);
+    }
+    if (event.kind === 6 || event.kind === 16) {
+      context.repostCounts.set(relatedId, (context.repostCounts.get(relatedId) ?? 0) + 1);
+    }
+    if (event.kind === 7) {
+      context.reactionCounts.set(relatedId, (context.reactionCounts.get(relatedId) ?? 0) + 1);
+    }
+    if (event.kind === 1) {
+      context.replyCounts.set(relatedId, (context.replyCounts.get(relatedId) ?? 0) + 1);
+    }
+  }
+
+  const sum = (m: Map<string, number>) => [...m.values()].reduce((a, b) => a + b, 0);
+  say(
+    `engagement: ${events.length} events, ${sum(context.zapTotals).toFixed(0)} sats, ` +
+      `${sum(context.replyCounts)} replies, ${sum(context.repostCounts)} reposts, ` +
+      `${sum(context.reactionCounts)} reactions`,
+  );
+  return context;
+}
+
+// ---------------------------------------------------------------------------
+// the analysis + the engagement mix
+// ---------------------------------------------------------------------------
+export interface GmstrAnalysis {
+  usable: VisualEvent[];
+  counts: Record<SentimentLabel, number>;
+  leadingSentiment: SentimentLabel;
+  trendingTopics: { topic: string; count: number }[];
+  primaryTopic: string;
+  style: string;
+  palette: string;
+  synthesis: ReturnType<typeof synthesizeVisual>;
+}
+
+export function analyse(notes: VisualEvent[], context: EngagementContext): GmstrAnalysis {
+  const usable = notes.filter((e) => e.content.trim().length > 0);
+  const decisions = usable.map((e) => determineSentimentDecision(e, context));
+
+  const counts: Record<SentimentLabel, number> = {
+    Euforic: 0,
+    Positive: 0,
+    Neutral: 0,
+    Negative: 0,
+  };
+  for (const d of decisions) counts[d.label] += 1;
+
+  const leadingSentiment: SentimentLabel =
+    counts.Euforic > 0
+      ? 'Euforic'
+      : counts.Positive >= counts.Negative && counts.Positive >= counts.Neutral
+        ? 'Positive'
+        : counts.Negative >= counts.Neutral
+          ? 'Negative'
+          : 'Neutral';
+
+  const topicCounter = new Map<string, number>();
+  for (const e of usable) {
+    for (const t of extractTopics(e)) topicCounter.set(t, (topicCounter.get(t) ?? 0) + 1);
+  }
+  const trendingTopics = [...topicCounter.entries()]
+    .map(([topic, count]) => ({ topic, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 6);
+
+  const synthesis = synthesizeVisual(notes, context, {
+    focusTopic: CONFIG.focusTopic,
+    styleBias: CONFIG.styleBias,
+    styleOverride: CONFIG.styleOverride,
+    sentiment: leadingSentiment,
+  });
+
+  return {
+    usable,
+    counts,
+    leadingSentiment,
+    trendingTopics,
+    primaryTopic: synthesis.topic,
+    style: synthesis.style,
+    palette: synthesis.palette,
+    synthesis,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// the local model
+// ---------------------------------------------------------------------------
+export async function askLocalModel(
+  system: string,
+  user: string,
+  label: string,
+  maxTokens = 400,
+): Promise<string> {
+  const res = await fetch(`${CONFIG.llmUrl}/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: CONFIG.llmModel,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      max_tokens: maxTokens,
+      temperature: 0.8,
+    }),
+    signal: AbortSignal.timeout(240_000),
+  });
+  if (!res.ok) throw new Error(`llm http ${res.status}`);
+  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+  const text = data.choices?.[0]?.message?.content ?? '';
+  say(`${label}: ${text.replace(/\s+/g, ' ').slice(0, 220)}`);
+  return text;
+}
+
+// ---------------------------------------------------------------------------
+// upload + publish
+// ---------------------------------------------------------------------------
+export async function uploadToBlossom(
+  filePath: string,
+  sk: Uint8Array,
+): Promise<{ url: string; tags: string[][] } | null> {
+  const bytes = await readFile(filePath);
+  const file = new File([bytes], filePath.split('/').pop() ?? 'gmstr.png', {
+    type: filePath.endsWith('.png') ? 'image/png' : 'image/jpeg',
+  });
+  const signer = { signEvent: async (e: never) => finalizeEvent(e, sk) } as never;
+  try {
+    const uploader = new BlossomUploader({ servers: CONFIG.blossomServers, signer });
+    const tags = await uploader.upload(file);
+    const urlTag = tags.find(([name]) => name === 'url' || name === 'r');
+    const url = urlTag?.[1] ?? tags[0]?.[1];
+    if (!url) return null;
+    return { url, tags };
+  } catch (e) {
+    say(`blossom upload failed: ${String(e).slice(0, 200)}`);
+    return null;
+  }
+}
+
+export async function publishNote(
+  sk: Uint8Array,
+  content: string,
+  tags: string[][],
+): Promise<string> {
+  const event = finalizeEvent(
+    {
+      kind: 1,
+      content,
+      created_at: Math.floor(Date.now() / 1000),
+      tags,
+    } as never,
+    sk,
+  );
+  const pubkey = await getPublicKey(sk);
+  say(`publishing as ${nip19.npubEncode(pubkey)} to ${CONFIG.relays.length} relays`);
+  const results = await Promise.allSettled(
+    CONFIG.relays.map((r) => pool.publish([r], event)),
+  );
+  const ok = results.filter((r) => r.status === 'fulfilled').length;
+  say(`published on ${ok}/${CONFIG.relays.length} relays`);
+  if (ok === 0) throw new Error('no relay accepted the note');
+  return event.id;
+}
+
+// ---------------------------------------------------------------------------
+// mode
+// ---------------------------------------------------------------------------
+/**
+ * Close the relay sockets and leave.
+ *
+ * nostr-tools' SimplePool keeps WebSocket connections open, so a script that
+ * merely falls off the end of main() never exits - the parent (the
+ * orchestrator) waits forever for it. Every script must end with this.
+ */
+export function shutdown(code = 0): void {
+  try {
+    pool.close(CONFIG.relays);
+  } catch {
+    /* the pool may not be open */
+  }
+  process.exit(code);
+}
+
+export function parseMode(): 'gm' | 'gn' {
+  const eq = process.argv.find((a) => a.startsWith('--mode='))?.split('=')[1];
+  const sp = process.argv.includes('--mode')
+    ? process.argv[process.argv.indexOf('--mode') + 1]
+    : undefined;
+  const raw = (eq ?? sp ?? (process.argv.includes('--gn') ? 'gn' : 'gm')).toLowerCase();
+  return raw === 'gn' ? 'gn' : 'gm';
+}
+
+// Relays that reject our key with "NIP-05 verification needed" throw inside
+// the pool's socket handler, long after the note is accepted elsewhere. That
+// is noise, not a failure - it must not take the process down with a non-zero
+// exit (systemd would mark the cron run failed).
+process.on('unhandledRejection', (reason) => {
+  const msg = String((reason as { message?: string })?.message ?? reason);
+  if (msg.includes('NIP-05') || msg.includes('blocked')) {
+    say(`relay complained (${msg}) - ignoring`);
+    return;
+  }
+  console.error('[gmstr] unhandled rejection:', reason);
+});
