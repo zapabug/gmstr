@@ -7,12 +7,14 @@
  * the orchestrator cannot drift apart.
  */
 
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, chmod } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { SimplePool, finalizeEvent, getPublicKey, nip19 } from 'nostr-tools';
+import { SimplePool, finalizeEvent, generateSecretKey, nip19, verifyEvent } from 'nostr-tools';
+import { BunkerSigner, parseBunkerInput } from 'nostr-tools/nip46';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
 import { BlossomUploader } from '@nostrify/nostrify/uploaders';
 
 import {
@@ -42,7 +44,10 @@ export const CONFIG = {
   confyctl: process.env.CONFYCTL ?? join(homedir(), '.local/bin/confyctl'),
   dumclawConfig: join(homedir(), '.config/dumclaw/config.toml'),
   stateFile: process.env.GMSTR_STATE ?? join(homedir(), '.dumclaw/gmstr_state.json'),
-  outputDir: join(homedir(), 'ComfyUI/output'),
+  // where confyctl saves renders (ComfyUI's --output-directory, see confy/start-comfy.sh)
+  outputDir: join(homedir(), 'Pictures/ComfyUI'),
+  // analyst reports and prompts: text, so they stay out of ~/Pictures
+  reportDir: join(homedir(), '.dumclaw/gmstr'),
   styleBias: Number(process.env.GMSTR_STYLE_BIAS ?? 45),
   focusTopic: process.env.GMSTR_FOCUS_TOPIC ?? '',
   styleOverride: (process.env.GMSTR_STYLE_OVERRIDE ?? 'auto') as
@@ -60,6 +65,14 @@ export const CONFIG = {
   windowHoursFallback: Number(process.env.GMSTR_WINDOW_HOURS ?? 12),
   /** 'auto' posts the commentary only when the analyst wrote a good one */
   commentary: (process.env.GMSTR_COMMENTARY ?? 'auto') as 'auto' | 'always' | 'never',
+  // The Jester Report is signed by Zapa's own identity (TugaJoe) through his
+  // NIP-46 bunker; the pairing lives outside the repo, mode 600.
+  bunkerFile: process.env.GMSTR_BUNKER_FILE ?? join(homedir(), '.config/gmstr/bunker.json'),
+  publishAs: process.env.GMSTR_PUBLISH_AS ?? DEFAULT_SOURCE,
+  bunkerTimeoutMs: Number(process.env.GMSTR_BUNKER_TIMEOUT_S ?? 120) * 1000,
+  // the voice runs hot on purpose: it should riff, not recite
+  voiceTemperature: Number(process.env.GMSTR_VOICE_TEMP ?? 3.0),
+  voiceMinP: Number(process.env.GMSTR_VOICE_MIN_P ?? 0.1),
   blossomServers: (process.env.BLOSSOM_SERVERS ?? 'https://blossom.primal.net/').split(','),
 };
 
@@ -321,6 +334,8 @@ export async function askLocalModel(
   user: string,
   label: string,
   maxTokens = 400,
+  temperature = 0.8,
+  minP?: number,
 ): Promise<string> {
   const res = await fetch(`${CONFIG.llmUrl}/chat/completions`, {
     method: 'POST',
@@ -332,7 +347,10 @@ export async function askLocalModel(
         { role: 'user', content: user },
       ],
       max_tokens: maxTokens,
-      temperature: 0.8,
+      temperature,
+      // llama.cpp: drop tokens under minP x the top token's probability, so a
+      // hot temperature stays wild without turning into word salad
+      ...(minP !== undefined && { min_p: minP }),
     }),
     signal: AbortSignal.timeout(240_000),
   });
@@ -368,22 +386,124 @@ export async function uploadToBlossom(
   }
 }
 
-export async function publishNote(
-  sk: Uint8Array,
-  content: string,
-  tags: string[][],
-): Promise<string> {
-  const event = finalizeEvent(
-    {
-      kind: 1,
-      content,
-      created_at: Math.floor(Date.now() / 1000),
-      tags,
-    } as never,
-    sk,
-  );
-  const pubkey = await getPublicKey(sk);
-  say(`publishing as ${nip19.npubEncode(pubkey)} to ${CONFIG.relays.length} relays`);
+// ---------------------------------------------------------------------------
+// the Jester Report - post text and the bunker that signs it
+// ---------------------------------------------------------------------------
+const REPORT_TAG = 'jesterreport';
+const COMMENTARY_MAX = 280;
+
+/**
+ * Third-party note text reaches the analyst (audit C16), and this post goes
+ * out under Zapa's own name, so the commentary is clamped: no links, no
+ * nostr entities, no hashtags, plain lines, a hard length cap.
+ */
+export function cleanCommentary(text: string): string {
+  const cleaned = text
+    .replace(/\b(?:https?|wss?):\/\/\S+/gi, '')
+    .replace(/\bnostr:\S+/gi, '')
+    .replace(/\b(?:npub|nsec|note|nevent|nprofile|naddr|nrelay)1[02-9ac-hj-np-z]+/gi, '')
+    .replace(/#(\w)/g, '$1')
+    .split('\n')
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+  if (cleaned.length <= COMMENTARY_MAX) return cleaned;
+  const cut = cleaned.slice(0, COMMENTARY_MAX);
+  return `${cut.slice(0, cut.lastIndexOf(' ') > 0 ? cut.lastIndexOf(' ') : COMMENTARY_MAX).trim()}…`;
+}
+
+/** The whole post. The dry run prints this same text. */
+export function reportContent(mode: 'gm' | 'gn', commentary: string, imageUrl: string): string {
+  return [`🃏 The Jester Report · ${mode.toUpperCase()}`, cleanCommentary(commentary), imageUrl, `#${REPORT_TAG}`]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+export function reportTags(extra: string[][]): string[][] {
+  return [['t', REPORT_TAG], ...extra];
+}
+
+interface BunkerPairing {
+  uri: string;
+  clientKey: string; // hex, gmstr's own NIP-46 client key (not a nostr identity)
+  pubkey: string; // hex of the identity the bunker must sign as
+}
+
+function withTimeout<T>(p: Promise<T>, what: string): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((_, reject) =>
+      setTimeout(
+        () => reject(new Error(`${what}: no answer from the bunker in ${CONFIG.bunkerTimeoutMs / 1000}s`)),
+        CONFIG.bunkerTimeoutMs,
+      ),
+    ),
+  ]);
+}
+
+/**
+ * Pair gmstr with the bunker once: connect with the bunker:// URI (its secret
+ * is single-use), check the bunker signs as the expected identity, save.
+ */
+export async function pairBunker(uri: string): Promise<string> {
+  const bp = await parseBunkerInput(uri);
+  if (!bp) throw new Error('not a bunker:// URI');
+  const clientKey = generateSecretKey();
+  const signer = new BunkerSigner(clientKey, bp, { pool });
+  try {
+    await withTimeout(signer.connect(), 'connect');
+    const pubkey = await withTimeout(signer.getPublicKey(), 'get_public_key');
+    const want = hexOf(CONFIG.publishAs);
+    if (pubkey !== want) {
+      throw new Error(
+        `the bunker signs as ${nip19.npubEncode(pubkey)}, expected ${nip19.npubEncode(want)} - not saved`,
+      );
+    }
+    await mkdir(join(CONFIG.bunkerFile, '..'), { recursive: true });
+    const pairing: BunkerPairing = { uri, clientKey: bytesToHex(clientKey), pubkey };
+    await writeFile(CONFIG.bunkerFile, JSON.stringify(pairing, null, 2), { mode: 0o600 });
+    await chmod(CONFIG.bunkerFile, 0o600);
+    return pubkey;
+  } finally {
+    await signer.close();
+  }
+}
+
+/** Sign through the saved pairing. Fails closed: no pairing, no post. */
+export async function signWithBunker(template: {
+  kind: number;
+  content: string;
+  tags: string[][];
+  created_at: number;
+}) {
+  if (!existsSync(CONFIG.bunkerFile)) {
+    throw new Error(`no bunker pairing at ${CONFIG.bunkerFile} - run: bun run scripts/gmstr-bunker.ts pair '<bunker://...>'`);
+  }
+  const pairing = JSON.parse(await readFile(CONFIG.bunkerFile, 'utf8')) as BunkerPairing;
+  const bp = await parseBunkerInput(pairing.uri);
+  if (!bp) throw new Error(`bad bunker URI in ${CONFIG.bunkerFile}`);
+  const signer = new BunkerSigner(hexToBytes(pairing.clientKey), bp, { pool });
+  try {
+    const event = await withTimeout(signer.signEvent(template), 'sign_event');
+    if (event.pubkey !== pairing.pubkey || !verifyEvent(event)) {
+      throw new Error(`the bunker returned an event not validly signed by ${nip19.npubEncode(pairing.pubkey)}`);
+    }
+    return event;
+  } finally {
+    await signer.close();
+  }
+}
+
+/** Sign the Jester Report through the bunker and publish it. */
+export async function publishReport(content: string, tags: string[][]): Promise<string> {
+  const event = await signWithBunker({
+    kind: 1,
+    content,
+    created_at: Math.floor(Date.now() / 1000),
+    tags,
+  });
+  say(`publishing as ${nip19.npubEncode(event.pubkey)} to ${CONFIG.relays.length} relays`);
   const results = await Promise.allSettled(
     CONFIG.relays.map((r) => pool.publish([r], event)),
   );

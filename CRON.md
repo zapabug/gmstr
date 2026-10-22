@@ -1,7 +1,8 @@
 # gmstr headless cron worker
 
 `scripts/gmstr-cron.ts` runs the gmstr pipeline without a browser, on a
-schedule, and publishes a gm/gn visual to Nostr.
+schedule, and publishes a GM/GN visual to Nostr as a **Jester Report**, signed
+by Zapa's own identity (TugaJoe) through his NIP-46 bunker.
 
 ## The pipeline
 
@@ -16,29 +17,55 @@ schedule, and publishes a gm/gn visual to Nostr.
 3. **Standards** - the analysis lives in `src/lib/visual.ts`, extracted from
    `src/pages/Index.tsx` so the UI and the worker share one implementation:
    sentiment -> palette, topic, camera style, then `buildPrompt()`.
-4. **Jester** - the local LLM (`llama.cpp` on `:8081`, no cloud, no API key)
-   reads the notes plus the analysis and writes the summary and the final
-   image prompt, following the gmstr standards.
-5. **Confy** - the prompt goes to ComfyUI through `confyctl`, which juggles the
+4. **Writer** - the local LLM (`llama.cpp` on `:8081`, no cloud, no API key)
+   reads the notes plus the analysis and writes a plain, factual summary and
+   the final image prompt, following the gmstr standards. It's the same model
+   server dumclaw uses, but the Jester agent itself takes no part in gmstr.
+5. **Voice** - one last model call (`scripts/gmstr-voice.ts`) makes fun of
+   that summary as Jester: a satirical gag. Deliberately simple - a two-line
+   prompt, the summary as its only clue, run very hot (temperature 3.0 with
+   `min_p` 0.1, which keeps it readable) so it riffs and deviates instead of
+   reciting. If it fails, the plain summary is posted.
+6. **Confy** - the prompt goes to ComfyUI through `confyctl`, which juggles the
    single GPU: LLM out -> ComfyUI in -> LLM back. Never both at once.
-6. **Publish** - the PNG goes to Blossom (through the app's own
+7. **Publish** - the PNG goes to Blossom (through the app's own
    `@nostrify/nostrify` uploader - Blossom auth is BUD-01 kind **24242**, not
-   the NIP-98 kind 27235) and we publish a kind-1 note:
+   the NIP-98 kind 27235), signed with **Jester's** key. The kind-1 note is
+   signed by **TugaJoe through the bunker** and reads:
 
-       gm
-       <summary>
+       🃏 The Jester Report · GM
+       <Jester's gag>
        <blossom url>
+       #jesterreport
 
-   with tags `visual-sentiment`, the sentiment, the topic, the style, an
-   `alt`, and a `p` tag for the source npub.
+   with tags `jesterreport`, `visual-sentiment`, the sentiment, the topic and
+   an `alt`. The `p` tag for the source is dropped while the source is the one
+   posting. The gag is clamped before it goes out (third-party note text
+   reaches the model, audit C16): links, `nostr:` URIs and npub/nsec-style
+   strings are stripped, hashtags lose their `#`, and it's capped at 280 chars.
 
 ## Running it
 
 ```sh
-bun run scripts/gmstr-cron.ts --mode gm            # morning post
+bun run scripts/gmstr-cron.ts --mode gm            # morning Jester Report
 bun run scripts/gmstr-cron.ts --mode gn            # evening post
 bun run scripts/gmstr-cron.ts --mode gm --dry-run  # everything but publish
 ```
+
+## The bunker (one-time pairing)
+
+gmstr has its own NIP-46 client key, separate from dumclaw's sudo pairing.
+The pairing lives in `~/.config/gmstr/bunker.json` (mode 600, outside the repo).
+
+```sh
+bun run scripts/gmstr-bunker.ts pair 'bunker://...'   # approve on the phone
+bun run scripts/gmstr-bunker.ts test                  # signs a test note, publishes nothing
+```
+
+`pair` refuses to save unless the bunker signs as `GMSTR_PUBLISH_AS`. For the
+timers to run unattended the bunker must **auto-approve kind 1** for this client.
+No pairing, or no answer within `GMSTR_BUNKER_TIMEOUT_S`: the run fails and
+nothing is posted. It never falls back to Jester's key.
 
 ## Scheduling
 
@@ -56,8 +83,9 @@ systemctl --user start gmstr-gm.service      # run one now
 journalctl --user -u gmstr-gm.service -f
 ```
 
-Jester can also trigger it on demand through the dumclaw skill
-`gmstr_visual` (`src/dumclaw/skills/gmstr.py` in the dumclaw repo).
+Only these timers run gmstr. dumclaw has no gmstr skill or cron handler
+(removed 2026-10-22): Jester's sole part is the key that signs the Blossom
+upload.
 
 ## Configuration
 
@@ -65,7 +93,12 @@ Jester can also trigger it on demand through the dumclaw skill
 | --- | --- | --- |
 | `GMSTR_SOURCE_NPUB` | TugaJoe (`joe@pleb.world`) | whose web of trust to read |
 | `GMSTR_RELAYS` | primal, nos.lol, einundzwanzig, damus | relays to read/publish on |
-| `GMSTR_PUBLISH_NSEC` | dumclaw's agent nsec | key to publish with |
+| `GMSTR_PUBLISH_AS` | TugaJoe | identity the bunker must sign the note as |
+| `GMSTR_BUNKER_FILE` | `~/.config/gmstr/bunker.json` | the pairing |
+| `GMSTR_BUNKER_TIMEOUT_S` | 120 | how long to wait for the bunker |
+| `GMSTR_VOICE_TEMP` | 3.0 | how hot the Jester voice runs |
+| `GMSTR_VOICE_MIN_P` | 0.1 | keeps a hot voice coherent; lower = wilder |
+| `GMSTR_PUBLISH_NSEC` | dumclaw's agent nsec | key for the Blossom upload auth only |
 | `GMSTR_WINDOW_HOURS` | 12 | fallback window when there is no state yet |
 | `GMSTR_MIN_WINDOW_H` | 2 | refuse to post inside this window |
 | `GMSTR_STYLE_BIAS` | 45 | trend weight vs sentiment (see the UI slider) |
@@ -75,10 +108,11 @@ Jester can also trigger it on demand through the dumclaw skill
 
 ## Notes
 
-- Everything is local. The only network traffic is relays, Blossom and the
-  model files - no cloud API, no key.
-- The `p` tag for the source is what "tagging tugajoe" means in Nostr; the
-  note body stays a clean `gm` + image.
+- Everything is local. The only network traffic is relays (including the
+  bunker's NIP-46 relays), Blossom and the model files - no cloud API, no key.
+- The `p` tag for the source is what "tagging tugajoe" means in Nostr. While
+  TugaJoe signs the report himself it's left off (no self-tag); it comes back
+  if `GMSTR_PUBLISH_AS` points at another identity.
 - `nostr-tools` 2.x returns an npub's hex as **ASCII bytes** and an nsec's key
   as **raw bytes**. `hexOf()` / `secretKeyOf()` in the worker handle both
   shapes - getting it wrong shows up as "Invalid public key" from a relay.

@@ -1,5 +1,5 @@
 /**
- * Agent 2 of 3: the prompt builder.
+ * Agent 2 of 4: the prompt builder.
  *
  * One focused job: turn agent 1's REPORT into one image prompt for confy.
  *
@@ -10,7 +10,7 @@
  *   bun run scripts/gmstr-prompt.ts --mode gm
  */
 
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { CONFIG, askLocalModel, parseMode, say, shutdown } from './lib/gmstr-core';
@@ -73,7 +73,8 @@ async function main() {
     .replace(/\s+/g, ' ')
     .trim();
 
-  const path = join(CONFIG.outputDir, `gmstr-${MODE}-${Date.now()}-prompt.txt`);
+  await mkdir(CONFIG.reportDir, { recursive: true });
+  const path = join(CONFIG.reportDir, `gmstr-${MODE}-${Date.now()}-prompt.txt`);
   await writeFile(path, prompt);
   say(`prompt written: ${path}`);
   console.log('---PROMPT---');

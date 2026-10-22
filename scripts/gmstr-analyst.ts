@@ -1,5 +1,5 @@
 /**
- * Agent 1 of 3: the analyst.
+ * Agent 1 of 4: the analyst.
  *
  * One focused job: work out what happened while we were away.
  *
@@ -8,15 +8,16 @@
  *   - the engagement mix (zaps -> theme, comments -> subject, reposts -> colour)
  *   - the top rated posts, read against those criteria
  *
- * It writes a REPORT (not a prompt). Agent 2 turns the report into the confy
- * prompt; the orchestrator turns the report's summary into the post. Keeping
+ * It writes a REPORT (not a prompt), plain and factual - no persona. Agent 2
+ * turns the report into the confy prompt; agent 3 retells the summary as
+ * Jester for the post. Keeping
  * the analysis and the prompt in separate runs is what stops the image prompt
  * from leaking into the published note.
  *
  *   bun run scripts/gmstr-analyst.ts --mode gm
  */
 
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import {
@@ -35,7 +36,7 @@ import {
 const MODE = parseMode();
 
 const SYSTEM = [
-  'You are Jester. You read what happened in a trusted circle of Nostr users while you were away, and you report it.',
+  'You are the analyst for a Nostr report. You read what happened in a trusted circle of Nostr users during a time window, and you report it plainly and accurately.',
   '',
   'You are given:',
   '- the notes from the window, with how many zaps, replies, reposts and reactions each one got',
@@ -49,7 +50,7 @@ const SYSTEM = [
   'SUBJECT: one short phrase - what the most commented post was about',
   'KEY POINTS:',
   '- three to six short bullets, the key contents of the notes',
-  'SUMMARY: one or two sentences, max 220 characters, in your own voice, saying what happened while you were away. No preamble.',
+  'SUMMARY: one or two plain, factual sentences, max 220 characters, saying what happened in the window. No jokes, no preamble.',
 ].join('\n');
 
 async function main() {
@@ -129,7 +130,8 @@ async function main() {
     text,
   ].join('\n');
 
-  const path = join(CONFIG.outputDir, `gmstr-${MODE}-${now}-report.md`);
+  await mkdir(CONFIG.reportDir, { recursive: true });
+  const path = join(CONFIG.reportDir, `gmstr-${MODE}-${now}-report.md`);
   await writeFile(path, report);
   say(`report written: ${path}`);
 
