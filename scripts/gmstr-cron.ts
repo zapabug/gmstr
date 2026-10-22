@@ -127,6 +127,27 @@ async function main() {
 
   if (dryRun) {
     say('dry run - not uploading, not publishing');
+    // Show exactly what would have gone out.
+    const preview = [
+      MODE.toLowerCase(),
+      report.summary,
+      '<blossom-url>',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    console.log('---POST---');
+    console.log(preview);
+    console.log('tags:');
+    for (const t of [
+      ['t', 'visual-sentiment'],
+      ['t', (report.tone || 'neutral').toLowerCase()],
+      ['t', report.theme.toLowerCase().slice(0, 40)],
+      ['alt', 'Visual generated from the sentiment and topics of the window.'],
+      ['p', sourceHex()],
+    ]) {
+      console.log(`  ${JSON.stringify(t)}`);
+    }
+    console.log('---END---');
     await run(CONFIG.confyctl, ['session', 'end']);
     shutdown(0);
   }
