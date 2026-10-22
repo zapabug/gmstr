@@ -22,493 +22,65 @@ import { useUploadFile } from '@/hooks/useUploadFile';
 import { useToast } from '@/hooks/useToast';
 import { cn } from '@/lib/utils';
 
-type SentimentLabel = 'Euforic' | 'Positive' | 'Neutral' | 'Negative';
-
-type CameraStyle =
-  | 'Realistic'
-  | 'Cartoon'
-  | 'Abstract'
-  | 'Painting'
-  | 'Photorealistic'
-  | '3D';
-
-type DecisionRule = {
-  sentiment: SentimentLabel;
-  topic: string;
-  style: CameraStyle;
-};
-
-type SentimentIntensity = 'low' | 'medium' | 'high' | 'max';
-
-type EngagementStats = {
-  zaps: number;
-  zapsCount: number;
-  replies: number;
-  reposts: number;
-  reactions: number;
-};
-
-type SentimentDecision = {
-  label: SentimentLabel;
-  intensity: SentimentIntensity;
-  isHighlight: boolean;
-  engagement: EngagementStats;
-};
-
-type ExportedNote = {
-  content: string;
-  created_at: number;
-  zaps: number;
-  reposts: number;
-  replies: number;
-  emojis: number;
-};
-
-type ExportPayload = {
-  exportedAt: string;
-  myPubkey: string;
-  myLastGmGn: {
-    id: string;
-    created_at: number;
-    content: string;
-    zaps: number;
-    reposts: number;
-    repliesCount: number;
-  } | null;
-  notes: ExportedNote[];
-  summaryStats: {
-    totalZapsAcrossNotes: number;
-    euforicNotesCount: number;
-    highestZaps: number;
-    notesIncluded: number;
-  };
-};
-
-type ScheduledPostType = 'GM' | 'GN';
-
-type VisualPrompt = {
-  sentiment: SentimentLabel;
-  topic: string;
-  style: CameraStyle;
-  palette: string;
-};
-
-type SentimentSource = 'global' | 'follows';
-
-type EngagementContext = {
-  zapTotals: Map<string, number>;
-  zapCounts: Map<string, number>;
-  replyCounts: Map<string, number>;
-  repostCounts: Map<string, number>;
-  reactionCounts: Map<string, number>;
-};
-
-type EventBundle = {
-  notes: NostrEvent[];
-  votes: NostrEvent[];
-  source: SentimentSource;
-  context: EngagementContext;
-};
-
-const SENTIMENT_WORDS: Record<SentimentLabel, string[]> = {
-  Euforic: ['euphoric', 'legendary', 'historic', 'explosive'],
-  Positive: [
-    'love',
-    'joy',
-    'bright',
-    'hope',
-    'glow',
-    'celebrate',
-    'victory',
-    'smile',
-    'sunrise',
-    'harmony',
-    'spark',
-    'uplift',
-  ],
-  Neutral: ['update', 'note', 'today', 'news', 'report', 'share', 'info', 'thread'],
-  Negative: [
-    'storm',
-    'loss',
-    'dark',
-    'crisis',
-    'fear',
-    'urgent',
-    'risk',
-    'collapse',
-    'warning',
-    'hurt',
-    'anger',
-  ],
-};
-
-const POSITIVE_EMOJI_THRESHOLD = 6;
-const EUFORIC_ZAP_THRESHOLD = 10000;
-const POSITIVE_ZAP_THRESHOLD = 1000;
-const HIGH_ENGAGEMENT_THRESHOLD = 1000;
-const EUFORIC_ENGAGEMENT_THRESHOLD = 15000;
-
-const SENTIMENT_PALETTES: Record<SentimentLabel, string> = {
-  Euforic: 'Electric gold, neon magenta, and radiant teal with prismatic spark trails',
-  Positive: 'Radiant amber, coral, and golden highlights with soft lavender haze',
-  Neutral: 'Balanced silver, muted teal, and warm ivory gradients',
-  Negative: 'Deep indigo, graphite, and cool cyan shadows with crimson accents',
-};
-
-const DECISION_MATRIX: DecisionRule[] = [
-  { sentiment: 'Positive', topic: 'art', style: 'Painting' },
-  { sentiment: 'Positive', topic: 'music', style: 'Cartoon' },
-  { sentiment: 'Neutral', topic: 'technology', style: 'Realistic' },
-  { sentiment: 'Neutral', topic: 'science', style: '3D' },
-  { sentiment: 'Negative', topic: 'climate change', style: 'Abstract' },
-  { sentiment: 'Negative', topic: 'politics', style: 'Photorealistic' },
-];
-
-const SENTIMENT_STYLES: Record<SentimentLabel, CameraStyle> = {
-  Euforic: 'Painting',
-  Positive: 'Painting',
-  Neutral: 'Realistic',
-  Negative: 'Abstract',
-};
-
-const CAMERA_STYLES: CameraStyle[] = [
-  'Realistic',
-  'Cartoon',
-  'Abstract',
-  'Painting',
-  'Photorealistic',
-  '3D',
-];
-
-const EUFORIC_STYLES: CameraStyle[] = ['Painting', 'Cartoon', '3D'];
-
-const SENTIMENT_BADGE_CLASSES: Record<SentimentLabel, string> = {
-  Euforic: 'bg-fuchsia-500/20 text-fuchsia-600 border-fuchsia-500/30',
-  Positive: 'bg-emerald-500/15 text-emerald-600 border-emerald-500/30',
-  Neutral: 'bg-slate-500/10 text-slate-600 border-slate-500/20',
-  Negative: 'bg-rose-500/15 text-rose-600 border-rose-500/30',
-};
-
-const SENTIMENT_GLOWS: Record<SentimentLabel, string> = {
-  Euforic: 'from-fuchsia-500/50 via-amber-400/30 to-transparent',
-  Positive: 'from-amber-400/40 via-rose-400/20 to-transparent',
-  Neutral: 'from-sky-400/30 via-slate-200/20 to-transparent',
-  Negative: 'from-indigo-500/40 via-cyan-500/20 to-transparent',
-};
-
-const INTENSITY_LABELS: Record<SentimentIntensity, string> = {
-  low: 'Low intensity',
-  medium: 'Moderate intensity',
-  high: 'High intensity',
-  max: 'Maximum intensity',
-};
-
-function normalizeTopic(value: string) {
-  return value.trim().toLowerCase();
-}
-
-function extractTopics(event: NostrEvent) {
-  const topics = new Set<string>();
-  event.tags
-    .filter(([name]) => name === 't')
-    .map(([, tag]) => normalizeTopic(tag))
-    .filter(Boolean)
-    .forEach((tag) => topics.add(tag));
-
-  const hashtagMatches = event.content.match(/#(\w+)/g) ?? [];
-  hashtagMatches
-    .map((tag) => normalizeTopic(tag.replace('#', '')))
-    .filter(Boolean)
-    .forEach((tag) => topics.add(tag));
-
-  return Array.from(topics);
-}
-
-function analyzeSentiment(text: string): SentimentLabel {
-  const content = text.toLowerCase();
-  const positiveMatches = SENTIMENT_WORDS.Positive.filter((word) =>
-    content.includes(word)
-  ).length;
-  const negativeMatches = SENTIMENT_WORDS.Negative.filter((word) =>
-    content.includes(word)
-  ).length;
-  const neutralMatches = SENTIMENT_WORDS.Neutral.filter((word) =>
-    content.includes(word)
-  ).length;
-
-  const score = positiveMatches - negativeMatches;
-  const total = Math.max(1, positiveMatches + negativeMatches + neutralMatches);
-  const normalizedScore = score / total;
-
-  if (normalizedScore > 0.3) {
-    return 'Positive';
-  }
-  if (normalizedScore < -0.3) {
-    return 'Negative';
-  }
-
-  return 'Neutral';
-}
-
-const GM_PATTERNS = ['gm', 'gn', 'gm gm', 'good morning', 'good night'];
-const MEDIA_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.mp4', '.mov'];
-const NEGATIVE_DOMAINS = ['substack.com', 'x.com', 'twitter.com'];
-const GM_MESSAGE = 'gm';
-const GN_MESSAGE = 'gn';
-
-function hasMedia(content: string) {
-  const lower = content.toLowerCase();
-  return MEDIA_EXTENSIONS.some((ext) => lower.includes(ext));
-}
-
-function containsGreeting(content: string) {
-  const lower = content.toLowerCase();
-  return GM_PATTERNS.some((pattern) => lower.includes(pattern));
-}
-
-function containsLinks(content: string) {
-  return /https?:\/\//.test(content);
-}
-
-function isHeavyPromo(content: string) {
-  const lower = content.toLowerCase();
-  return NEGATIVE_DOMAINS.some((domain) => lower.includes(domain));
-}
-
-function countEmojis(content: string) {
-  const matches = content.match(/\p{Extended_Pictographic}/gu);
-  return matches ? matches.length : 0;
-}
-
-function isMostlyLinks(content: string) {
-  const words = content.split(/\s+/).filter(Boolean);
-  const links = words.filter((word) => word.startsWith('http')).length;
-  return words.length > 0 && links / words.length > 0.5;
-}
-
-function isHeavyRepost(event: NostrEvent, engagement: EngagementStats) {
-  const hasOriginalContent = event.content.trim().length > 40;
-  return engagement.reposts >= 3 && !hasOriginalContent;
-}
-
-function parseZapRequestAmount(description: string) {
-  try {
-    const parsed = JSON.parse(description) as { tags?: string[][] };
-    const amountTag = parsed.tags?.find(([name]) => name === 'amount')?.[1];
-    const amount = amountTag ? Number.parseInt(amountTag, 10) : 0;
-    return Number.isNaN(amount) ? 0 : amount;
-  } catch {
-    return 0;
-  }
-}
-
-function shortenNpub(npub: string) {
-  return `${npub.slice(0, 12)}...${npub.slice(-4)}`;
-}
-
-function canExportNotes(notes: NostrEvent[]) {
-  return notes.length > 0;
-}
-
-function resolveDisplayName(metadata?: NostrMetadata, pubkey?: string) {
-  const name = metadata?.name || metadata?.display_name || metadata?.username;
-  if (name) return name;
-  if (!pubkey) return 'nostr user';
-  const npub = nip19.npubEncode(pubkey);
-  return shortenNpub(npub);
-}
-
-function getAuthorFallback(pubkey: string) {
-  return shortenNpub(nip19.npubEncode(pubkey));
-}
-
-function buildExportNotes(notes: NostrEvent[], context: EngagementContext) {
-  return notes
-    .map((event) => {
-      const engagement = computeEngagementStats(event, context);
-      return { event, engagement };
-    })
-    .sort((a, b) => b.engagement.zaps - a.engagement.zaps);
-}
-
-function scoreNote(engagement: EngagementStats) {
-  return (
-    engagement.zaps * 1.5 +
-    engagement.zapsCount * 25 +
-    engagement.replies * 12 +
-    engagement.reposts * 10 +
-    engagement.reactions * 5
-  );
-}
-
-function formatLocalTime(date: Date, timeZone: string) {
-  try {
-    return new Intl.DateTimeFormat('en-US', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-      timeZone,
-    }).format(date);
-  } catch {
-    return date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-  }
-}
-
-function getLocalDateKey(date: Date, timeZone: string) {
-  try {
-    return date.toLocaleDateString('en-CA', { timeZone });
-  } catch {
-    return date.toLocaleDateString('en-CA');
-  }
-}
-
-function computeNextSchedule(
-  timeZone: string,
-  gmTime: string,
-  gnTime: string,
-  scheduledType: ScheduledPostType
-) {
-  const now = new Date();
-  let nowInZone = now;
-
-  try {
-    nowInZone = new Date(
-      now.toLocaleString('en-US', {
-        timeZone,
-      })
-    );
-  } catch {
-    nowInZone = now;
-  }
-
-  const [gmHour, gmMinute] = gmTime.split(':').map(Number);
-  const [gnHour, gnMinute] = gnTime.split(':').map(Number);
-
-  const targetTime =
-    scheduledType === 'GM'
-      ? { hour: gmHour, minute: gmMinute }
-      : { hour: gnHour, minute: gnMinute };
-
-  const next = new Date(nowInZone);
-  next.setSeconds(0, 0);
-  next.setHours(targetTime.hour, targetTime.minute, 0, 0);
-
-  if (next <= nowInZone) {
-    next.setDate(next.getDate() + 1);
-  }
-
-  return {
-    nextRun: next,
-    nextRunLocal: formatLocalTime(next, timeZone),
-  };
-}
-
-function sanitizeContent(content: string) {
-  if (content.length <= 600) return content;
-  return `${content.slice(0, 600)}…`;
-}
-
-function isGmGn(content: string) {
-  const lower = content.toLowerCase();
-  return GM_PATTERNS.some((pattern) => lower.includes(pattern));
-}
-
-function computeEngagementStats(event: NostrEvent, context: EngagementContext): EngagementStats {
-  const zaps = context.zapTotals.get(event.id) ?? 0;
-  const zapsCount = context.zapCounts.get(event.id) ?? 0;
-  const replies = context.replyCounts.get(event.id) ?? 0;
-  const reposts = context.repostCounts.get(event.id) ?? 0;
-  const reactions = context.reactionCounts.get(event.id) ?? 0;
-
-  return { zaps, zapsCount, replies, reposts, reactions };
-}
-
-function determineSentimentDecision(
-  event: NostrEvent,
-  context: EngagementContext
-): SentimentDecision {
-  const engagement = computeEngagementStats(event, context);
-  const totalEngagement =
-    engagement.zaps + engagement.replies + engagement.reposts + engagement.reactions;
-
-  if (
-    engagement.zaps >= EUFORIC_ZAP_THRESHOLD ||
-    totalEngagement >= EUFORIC_ENGAGEMENT_THRESHOLD ||
-    engagement.zapsCount >= 50
-  ) {
-    return { label: 'Euforic', intensity: 'max', isHighlight: true, engagement };
-  }
-
-  if (engagement.zaps >= POSITIVE_ZAP_THRESHOLD || totalEngagement >= HIGH_ENGAGEMENT_THRESHOLD) {
-    return {
-      label: 'Positive',
-      intensity: 'high',
-      isHighlight: engagement.zaps >= POSITIVE_ZAP_THRESHOLD * 3 || engagement.zapsCount >= 20,
-      engagement,
-    };
-  }
-
-  const content = event.content;
-  if (containsGreeting(content) || hasMedia(content) || countEmojis(content) >= POSITIVE_EMOJI_THRESHOLD) {
-    return { label: 'Positive', intensity: 'high', isHighlight: false, engagement };
-  }
-
-  if (containsGreeting(content) && engagement.reactions >= 5) {
-    return { label: 'Positive', intensity: 'high', isHighlight: false, engagement };
-  }
-
-  if (
-    (containsLinks(content) && !hasMedia(content)) ||
-    isHeavyPromo(content) ||
-    isMostlyLinks(content) ||
-    isHeavyRepost(event, engagement)
-  ) {
-    return { label: 'Negative', intensity: 'low', isHighlight: false, engagement };
-  }
-
-  const base = analyzeSentiment(content);
-  return {
-    label: base,
-    intensity: base === 'Negative' ? 'low' : 'medium',
-    isHighlight: false,
-    engagement,
-  };
-}
-
-function pickCameraStyle(
-  sentiment: SentimentLabel,
-  topic: string,
-  bias: number,
-  override: CameraStyle | 'auto'
-): CameraStyle {
-  if (override !== 'auto') return override;
-
-  if (sentiment === 'Euforic') {
-    return EUFORIC_STYLES[Math.floor(Math.random() * EUFORIC_STYLES.length)] ?? 'Painting';
-  }
-
-  const normalizedTopic = normalizeTopic(topic);
-  const rule = DECISION_MATRIX.find(
-    (item) => item.sentiment === sentiment && item.topic === normalizedTopic
-  );
-
-  if (rule && bias < 60) {
-    return rule.style;
-  }
-
-  return SENTIMENT_STYLES[sentiment];
-}
-
-function buildPrompt({ sentiment, topic, style, palette }: VisualPrompt) {
-  const descriptors: Record<SentimentLabel, string> = {
-    Euforic: 'euphoric, vibrant, and celebratory',
-    Positive: 'uplifting, luminous, and hopeful',
-    Neutral: 'balanced, analytical, and serene',
-    Negative: 'moody, intense, and reflective',
-  };
-
-  return `A ${style.toLowerCase()} scene inspired by ${topic}, ${descriptors[sentiment]} in tone. Palette: ${palette}. Include cinematic lighting, layered depth, and a subtle sense of motion.`;
-}
+import {
+  analyzeSentiment,
+  buildPrompt,
+  computeEngagementStats,
+  determineSentimentDecision,
+  extractTopics,
+  pickCameraStyle,
+  SENTIMENT_BADGE_CLASSES,
+  SENTIMENT_GLOWS,
+  SENTIMENT_PALETTES,
+  SENTIMENT_STYLES,
+  DECISION_MATRIX,
+  CAMERA_STYLES,
+  EUFORIC_STYLES,
+  INTENSITY_LABELS,
+  POSITIVE_EMOJI_THRESHOLD,
+  EUFORIC_ZAP_THRESHOLD,
+  POSITIVE_ZAP_THRESHOLD,
+  HIGH_ENGAGEMENT_THRESHOLD,
+  EUFORIC_ENGAGEMENT_THRESHOLD,
+  GM_PATTERNS,
+  MEDIA_EXTENSIONS,
+  NEGATIVE_DOMAINS,
+  GM_MESSAGE,
+  GN_MESSAGE,
+  normalizeTopic,
+  hasMedia,
+  containsGreeting,
+  containsLinks,
+  isHeavyPromo,
+  countEmojis,
+  isMostlyLinks,
+  isHeavyRepost,
+  parseZapRequestAmount,
+  shortenNpub,
+  canExportNotes,
+  resolveDisplayName,
+  getAuthorFallback,
+  buildExportNotes,
+  scoreNote,
+  formatLocalTime,
+  getLocalDateKey,
+  computeNextSchedule,
+  sanitizeContent,
+  isGmGn,
+  type CameraStyle,
+  type DecisionRule,
+  type EngagementContext,
+  type EngagementStats,
+  type EventBundle,
+  type ExportedNote,
+  type ExportPayload,
+  type ScheduledPostType,
+  type SentimentDecision,
+  type SentimentIntensity,
+  type SentimentLabel,
+  type SentimentSource,
+  type VisualPrompt,
+} from '@/lib/visual';
 
 const Index = () => {
   useSeoMeta({
@@ -1339,7 +911,7 @@ const Index = () => {
                             <span>🔁 {engagement.reposts}</span>
                             <span>✨ {engagement.reactions}</span>
                           </div>
-                          <NoteContent event={event} className="text-sm text-foreground/90" />
+                          <NoteContent event={event as NostrEvent} className="text-sm text-foreground/90" />
                         </div>
                       );
                     })}

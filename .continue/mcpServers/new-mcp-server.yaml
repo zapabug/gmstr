@@ -1,0 +1,13 @@
+name: My MCP Tools
+version: 0.0.1
+schema: v1
+mcpServers:
+  - name: applesauce
+    type: streamable-http
+    url: https://mcp.applesauce.build/mcp
+
+  - name: nostr
+    command: npx
+    args:
+      - -y
+      - "@nostrbook/mcp@latest"
