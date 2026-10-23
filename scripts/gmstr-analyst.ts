@@ -25,6 +25,8 @@ import {
   analyse,
   askLocalModel,
   buildEngagementContext,
+  LATEST,
+  collectLatest,
   collectNotes,
   loadState,
   parseMode,
@@ -61,7 +63,7 @@ async function main() {
   const since = state[MODE]?.lastRun ?? now - CONFIG.windowHoursFallback * 3600;
   const windowHours = (now - since) / 3600;
 
-  if (state[MODE]?.lastRun && windowHours < CONFIG.minWindowHours) {
+  if (!LATEST && state[MODE]?.lastRun && windowHours < CONFIG.minWindowHours) {
     say(
       `window is only ${windowHours.toFixed(1)}h (last ${MODE} post was ` +
         `${new Date(state[MODE].lastRun * 1000).toISOString()}) - skipping`,
@@ -70,9 +72,13 @@ async function main() {
   }
   say(`window: ${windowHours.toFixed(1)}h (since ${new Date(since * 1000).toISOString()})`);
 
-  const authors = await resolveWebOfTrust();
-  const notes = await collectNotes(authors, since, now);
-  say(`collected ${notes.length} notes from ${authors.length} trusted pubkeys`);
+  const authors = LATEST ? [] : await resolveWebOfTrust();
+  const notes = LATEST ? await collectLatest() : await collectNotes(authors, since, now);
+  say(
+    LATEST
+      ? `collected the latest ${notes.length} notes from ${CONFIG.relays.join(', ')}`
+      : `collected ${notes.length} notes from ${authors.length} trusted pubkeys`,
+  );
   if (!notes.length) {
     say('nothing happened in this window - nothing to report');
     process.exit(4);
@@ -112,6 +118,10 @@ async function main() {
   ].join('\n');
 
   const text = await askLocalModel(SYSTEM, user, 'analyst');
+  // the audit checks the report against exactly what the analyst read
+  const notesPath = join(CONFIG.reportDir, `gmstr-${MODE}-${now}-notes.txt`);
+  await mkdir(CONFIG.reportDir, { recursive: true });
+  await writeFile(notesPath, sample.join('\n'));
 
   const report = [
     `# gmstr ${MODE} report`,
@@ -148,7 +158,7 @@ async function main() {
   const summary = clean(text.match(/SUMMARY:\s*(.+?)(?:\n\s*[A-Z]+:|$)/is)?.[1] ?? '');
 
   console.log('---REPORT---');
-  console.log(JSON.stringify({ path, tone, theme, subject, summary, report }));
+  console.log(JSON.stringify({ path, notesPath, tone, theme, subject, summary, report }));
   console.log('---END---');
   shutdown(0);
 }

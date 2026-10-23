@@ -29,6 +29,7 @@ import {
   collectNotes,
   hexOf,
   loadSecretKey,
+  posterHex,
   loadState,
   parseMode,
   publishReport,
@@ -85,14 +86,44 @@ async function main() {
   }
   if (analyst.code !== 0) throw new Error(`analyst failed (${analyst.code})`);
 
-  const report = extract<{
+  let report = extract<{
     path: string;
+    notesPath: string;
     tone: string;
     theme: string;
     subject: string;
     summary: string;
+    report: string;
   }>(analyst.out, 'REPORT');
   if (!report) throw new Error('analyst produced no report');
+
+  // ---- run 1b: the audit (GMSTR_AUDIT=1) --------------------------------------
+  // a wilder analyst model writes the report, the careful one checks it
+  let auditRemoved = '';
+  if (process.env.GMSTR_AUDIT) {
+    say('--- run 1b: audit');
+    const audit = await run(bun, [
+      'run',
+      join(scripts, 'gmstr-audit.ts'),
+      `--mode=${MODE}`,
+      `--report=${report.path}`,
+      `--notes=${report.notesPath}`,
+    ]);
+    process.stdout.write(audit.out);
+    const audited = extract<{ path: string; summary: string; removed: string; report: string }>(audit.out, 'AUDIT');
+    if (audit.code === 0 && audited) {
+      report = { ...report, path: audited.path, summary: audited.summary, report: audited.report };
+      auditRemoved = audited.removed;
+    } else {
+      say(`audit failed (${audit.code}) - using the analyst report as written`);
+    }
+  }
+
+  // ---- the pick: the most engaging reply, shared by the image and the joke ----
+  const picker = await run(bun, ['run', join(scripts, 'gmstr-pick.ts'), `--mode=${MODE}`]);
+  process.stdout.write(picker.out);
+  const picked = extract<{ path: string }>(picker.out, 'PICK');
+  if (!picked) say('no reply to roast - image and voice use the plain report');
 
   // ---- run 2: the prompt builder ----------------------------------------
   say('--- run 2/4: prompt builder');
@@ -101,6 +132,7 @@ async function main() {
     join(scripts, 'gmstr-prompt.ts'),
     `--mode=${MODE}`,
     `--report=${report.path}`,
+    ...(picked ? [`--pick=${picked.path}`] : []),
   ]);
   process.stdout.write(builder.out);
   if (builder.code !== 0) throw new Error(`prompt builder failed (${builder.code})`);
@@ -113,17 +145,36 @@ async function main() {
   // ---- run 3: the voice ---------------------------------------------------
   say('--- run 3/4: voice');
   let commentary = commentaryOf(report.summary);
+
+  // the analyst's key points are the happenings the voice mocks
+  const happenings =
+    report.report.match(/KEY POINTS:\**\s*([\s\S]*?)\n\s*\**SUMMARY/i)?.[1]?.replace(/\*/g, '').trim() || commentary;
   if (commentary) {
     const voice = await run(bun, [
       'run',
       join(scripts, 'gmstr-voice.ts'),
       `--mode=${MODE}`,
-      `--summary=${commentary}`,
+      `--summary=${happenings}`,
+      ...(picked ? [`--pick=${picked.path}`] : []),
     ]);
     process.stdout.write(voice.out);
-    const voiced = extract<{ path: string; voice: string }>(voice.out, 'VOICE');
+    const voiced = extract<{ path: string; voice: string; drafts: string[] }>(voice.out, 'VOICE');
     if (voice.code === 0 && voiced?.voice) {
       commentary = voiced.voice;
+      // run 3b: the judge picks the best of the drafts
+      if (picked && voiced.drafts?.length > 1) {
+        const judge = await run(bun, [
+          'run',
+          join(scripts, 'gmstr-judge.ts'),
+          `--pick=${picked.path}`,
+          `--summary=${report.summary}`,
+          `--drafts=${JSON.stringify(voiced.drafts)}`,
+        ]);
+        process.stdout.write(judge.out);
+        const judged = extract<{ voice: string }>(judge.out, 'JUDGE');
+        if (judge.code === 0 && judged?.voice) commentary = judged.voice;
+        else say(`judge failed (${judge.code}) - posting the first draft`);
+      }
     } else {
       // a failed voice shouldn't cost the post: fall back to the plain summary
       say(`voice failed (${voice.code}) - posting the plain summary`);
@@ -132,6 +183,7 @@ async function main() {
 
   // ---- run 4: render, upload, publish ------------------------------------
   say('--- run 4/4: render + publish');
+  const poster = await posterHex();
 
   // One confyctl session for the whole run: ComfyUI comes up once, holds the
   // model, renders, and goes back down. The LLM is released for the duration
@@ -155,7 +207,7 @@ async function main() {
     console.log(`---POST--- (signed by ${CONFIG.publishAs} through the bunker)`);
     console.log(reportContent(MODE, commentary, '<blossom-url>'));
     console.log('tags:');
-    for (const t of postTags(report)) {
+    for (const t of postTags(report, poster)) {
       console.log(`  ${JSON.stringify(t)}`);
     }
     console.log('---END---');
@@ -175,7 +227,14 @@ async function main() {
   // voice, the image. The image prompt is NOT part of it. Signed by Zapa's
   // identity through the bunker; the upload above used Jester's key.
   const content = reportContent(MODE, commentary, uploaded.url);
-  const id = await publishReport(content, [...postTags(report), ...uploaded.tags]);
+  let id: string;
+  try {
+    id = await publishReport(content, [...postTags(report, poster), ...uploaded.tags]);
+  } catch (e) {
+    // a bunker timeout must not leave the GPU without the LLM
+    await run(CONFIG.confyctl, ['session', 'end']);
+    throw e;
+  }
   say(`done - event ${id}`);
 
   await run(CONFIG.confyctl, ['session', 'end']);
@@ -193,7 +252,7 @@ function commentaryOf(summary: string): string {
   return summary || '';
 }
 
-function postTags(report: { tone?: string; theme: string }): string[][] {
+function postTags(report: { tone?: string; theme: string }, poster: string): string[][] {
   const tags = [
     ['t', 'visual-sentiment'],
     ['t', (report.tone || 'neutral').toLowerCase()],
@@ -201,7 +260,7 @@ function postTags(report: { tone?: string; theme: string }): string[][] {
     ['alt', 'Visual generated from the sentiment and topics of the window.'],
   ];
   // tag the source, unless the source is the one posting
-  if (sourceHex() !== hexOf(CONFIG.publishAs)) tags.push(['p', sourceHex()]);
+  if (sourceHex() !== poster) tags.push(['p', sourceHex()]);
   return reportTags(tags);
 }
 

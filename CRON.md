@@ -1,8 +1,10 @@
 # gmstr headless cron worker
 
 `scripts/gmstr-cron.ts` runs the gmstr pipeline without a browser, on a
-schedule, and publishes a GM/GN visual to Nostr as a **Jester Report**, signed
-by Zapa's own identity (TugaJoe) through his NIP-46 bunker.
+schedule, and publishes a GM/GN visual to Nostr as a **Jester Report**. The
+report is **Jester's own account**: signed with the dumclaw agent key, with a `p`
+tag mentioning the source (TugaJoe). No bunker is involved, so a phone that is
+off can't stop a post.
 
 ## The pipeline
 
@@ -17,32 +19,69 @@ by Zapa's own identity (TugaJoe) through his NIP-46 bunker.
 3. **Standards** - the analysis lives in `src/lib/visual.ts`, extracted from
    `src/pages/Index.tsx` so the UI and the worker share one implementation:
    sentiment -> palette, topic, camera style, then `buildPrompt()`.
-4. **Writer** - the local LLM (`llama.cpp` on `:8081`, no cloud, no API key)
-   reads the notes plus the analysis and writes a plain, factual summary and
-   the final image prompt, following the gmstr standards. It's the same model
-   server dumclaw uses, but the Jester agent itself takes no part in gmstr.
-5. **Voice** - one last model call (`scripts/gmstr-voice.ts`) makes fun of
-   that summary as Jester: a satirical gag. Deliberately simple - a two-line
-   prompt, the summary as its only clue, run very hot (temperature 3.0 with
-   `min_p` 0.1, which keeps it readable) so it riffs and deviates instead of
-   reciting. If it fails, the plain summary is posted.
-6. **Confy** - the prompt goes to ComfyUI through `confyctl`, which juggles the
+4. **Analyst** (`gmstr-analyst.ts`) - the local LLM (`llama.cpp` on `:8081`, no
+   cloud, no API key) reads the top-rated notes with their engagement and
+   writes tone, theme, subject, key points and a plain summary. It never sees
+   the image or the jokes. With `GMSTR_AUDIT=1` a second model checks the
+   report against the same notes (`gmstr-audit.ts`) and cuts anything they
+   don't support; an unreadable audit leaves the report as written.
+5. **Pick** (`gmstr-pick.ts`) - the most engaging *reply* of the window, ranked
+   zaps > replies > reactions > reposts, with the post it answers. It is a
+   second signal for the image's mood and one extra happening for the jokes.
+6. **Prompt** (`gmstr-prompt.ts`) - turns the report (and the pick's mood) into
+   one image prompt. The image shows the vibe, not the words: no names or
+   brands, and a closing "no text" sentence (signs are allowed).
+7. **Voice** (`gmstr-voice.ts`) - mocks the day. Each of five drafts takes one
+   happening from the key points ("These are the top happenings on Nostr from
+   last night. Mock them hard."), run very hot (temperature 3.0 with `min_p`
+   0.1). Drafts that echo their source, leak instructions or run long are
+   dropped. **Judge** (`gmstr-judge.ts`) then scores each draft in its own
+   short chat and picks the best; an invented claim costs 4 points. If either
+   step fails, the first draft or the plain summary is posted.
+8. **Confy** - the prompt goes to ComfyUI through `confyctl`, which juggles the
    single GPU: LLM out -> ComfyUI in -> LLM back. Never both at once.
-7. **Publish** - the PNG goes to Blossom (through the app's own
+9. **Publish** - the PNG goes to Blossom (through the app's own
    `@nostrify/nostrify` uploader - Blossom auth is BUD-01 kind **24242**, not
-   the NIP-98 kind 27235), signed with **Jester's** key. The kind-1 note is
-   signed by **TugaJoe through the bunker** and reads:
+   the NIP-98 kind 27235), and the kind-1 note is signed with **Jester's**
+   key:
 
        🃏 The Jester Report · GM
        <Jester's gag>
        <blossom url>
        #jesterreport
 
-   with tags `jesterreport`, `visual-sentiment`, the sentiment, the topic and
-   an `alt`. The `p` tag for the source is dropped while the source is the one
-   posting. The gag is clamped before it goes out (third-party note text
-   reaches the model, audit C16): links, `nostr:` URIs and npub/nsec-style
-   strings are stripped, hashtags lose their `#`, and it's capped at 280 chars.
+   with tags `jesterreport`, `visual-sentiment`, the sentiment, the topic, an
+   `alt` and a `p` tag for the source. The gag is clamped before it goes out
+   (third-party note text reaches the model, audit C16): links, `nostr:` URIs
+   and npub/nsec-style strings are stripped, hashtags lose their `#`, and it's
+   capped at 280 chars. A relay only counts when it answers OK; the run fails
+   if none does.
+
+## Models per step
+
+One model sits on the card at a time (`--models-max 1`), so each change of step
+model is a swap of about 20s. Defaults in `gmstr-core.ts`, overridable by env:
+
+| Step | Default | Env |
+|---|---|---|
+| analyst, audit, judge | `LLM_MODEL` (Ministral) | `GMSTR_MODEL_ANALYST` |
+| image prompt | Revenant | `GMSTR_MODEL_PROMPT` |
+| jokes | Apollyon | `GMSTR_MODEL_VOICE` |
+
+`GMSTR_SINGLE_MODEL=1` ignores the split and runs everything on `LLM_MODEL`.
+Thinking is switched off on every call (Qwen3-style models otherwise spend the
+whole token budget on hidden reasoning).
+
+## Testing and comparing
+
+- `GMSTR_RELAYS=wss://nostr.mom GMSTR_LATEST=40` skips the web of trust and the
+  window and takes the 40 newest notes of that relay.
+- `GMSTR_SNAPSHOT=<file>` freezes every relay answer on the first run and
+  replays it afterwards, so setups are compared on exactly the same notes.
+- `scripts/gmstr-compare.ts --presets=mistral-only,split,revenant-audited`
+  runs the whole dry run once per setup; `compare/index.html` cycles through
+  the results (summary, jokes, image, similarity). `compare/data*.js`, the
+  snapshots and the images are local and not committed.
 
 ## Running it
 
@@ -52,40 +91,50 @@ bun run scripts/gmstr-cron.ts --mode gn            # evening post
 bun run scripts/gmstr-cron.ts --mode gm --dry-run  # everything but publish
 ```
 
-## The bunker (one-time pairing)
+## The bunker (optional)
 
-gmstr has its own NIP-46 client key, separate from dumclaw's sudo pairing.
-The pairing lives in `~/.config/gmstr/bunker.json` (mode 600, outside the repo).
+Signing is with Jester's key by default. `GMSTR_SIGN=bunker` brings back the old
+path: gmstr's own NIP-46 client key, paired once with the bunker of
+`GMSTR_PUBLISH_AS` (`~/.config/gmstr/bunker.json`, mode 600, outside the repo).
 
 ```sh
 bun run scripts/gmstr-bunker.ts pair 'bunker://...'   # approve on the phone
 bun run scripts/gmstr-bunker.ts test                  # signs a test note, publishes nothing
 ```
 
-`pair` refuses to save unless the bunker signs as `GMSTR_PUBLISH_AS`. For the
-timers to run unattended the bunker must **auto-approve kind 1** for this client.
-No pairing, or no answer within `GMSTR_BUNKER_TIMEOUT_S`: the run fails and
-nothing is posted. It never falls back to Jester's key.
+`pair` refuses to save unless the bunker signs as `GMSTR_PUBLISH_AS`. In bunker
+mode the bunker must auto-approve kind 1 for this client; no pairing, or no
+answer within `GMSTR_BUNKER_TIMEOUT_S`, fails the run.
 
 ## Scheduling
 
-Two systemd user timers (wall-clock exact, and `Persistent=true` so a missed
-run happens when the machine comes back):
+dumclaw's cron scheduler runs gmstr as two **locked config jobs** (since
+2026-10-22; before that, two systemd user timers). They're set in
+`~/.config/dumclaw/config.toml`:
 
-| Timer | When | Does |
-| --- | --- | --- |
-| `gmstr-gm.timer` | 07:30 | `--mode=gm` |
-| `gmstr-gn.timer` | 22:30 | `--mode=gn` |
-
-```sh
-systemctl --user list-timers 'gmstr*'
-systemctl --user start gmstr-gm.service      # run one now
-journalctl --user -u gmstr-gm.service -f
+```toml
+[cron]
+gmstr_gm = "daily 07:30"
+gmstr_gn = "daily 22:30"
 ```
 
-Only these timers run gmstr. dumclaw has no gmstr skill or cron handler
-(removed 2026-10-22): Jester's sole part is the key that signs the Blossom
-upload.
+| Job | When | Does |
+| --- | --- | --- |
+| `gmstr GM Jester Report` | 07:30 | `--mode=gm` |
+| `gmstr GN Jester Report` | 22:30 | `--mode=gn` |
+
+The handler is `src/dumclaw/skills/gmstr_cron.py` in dumclaw-nostr. It's a
+cron handler, **not a skill**: Jester can't call it, and its cron skills can
+list these jobs but not add, enable, disable or delete them. Change or remove
+a schedule in the config, then restart dumclaw. A run missed while dumclaw was
+down fires once when it comes back. Each run has `nice 5` and a 15 minute limit.
+
+```sh
+cat ~/.dumclaw/cron_jobs.json                   # next_run, last_result
+bun run scripts/gmstr-cron.ts --mode gn         # run one by hand
+```
+
+Jester's only part in gmstr is the key that signs the Blossom upload.
 
 ## Configuration
 

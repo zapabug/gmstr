@@ -31,3 +31,9 @@ yarn.lock
 .env
 .env.*
 !.env.example
+
+# model comparison: local results, snapshots of other people's notes, renders
+compare/data*.js
+compare/snapshot*.json
+compare/img/
+compare/run.log

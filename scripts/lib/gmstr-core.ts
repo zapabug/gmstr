@@ -8,11 +8,11 @@
  */
 
 import { readFile, writeFile, mkdir, chmod } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { SimplePool, finalizeEvent, generateSecretKey, nip19, verifyEvent } from 'nostr-tools';
+import { SimplePool, finalizeEvent, generateSecretKey, getPublicKey, nip19, verifyEvent } from 'nostr-tools';
 import { BunkerSigner, parseBunkerInput } from 'nostr-tools/nip46';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
 import { BlossomUploader } from '@nostrify/nostrify/uploaders';
@@ -41,6 +41,14 @@ export const CONFIG = {
   ).split(','),
   llmUrl: process.env.LLM_URL ?? 'http://127.0.0.1:8081/v1',
   llmModel: process.env.LLM_MODEL ?? 'Ministral-3-8B-Instruct-2512-Q4_K_M',
+  // One model per step (the card holds one at a time, so a step change is a
+  // model swap). Analyst and judge stay on llmModel; the jokes come from
+  // Apollyon, the scene prompt from Revenant. GMSTR_SINGLE_MODEL=1 ignores
+  // the split so one model can be run end to end (the comparison does this).
+  modelVoice: process.env.GMSTR_MODEL_VOICE ?? 'grok-oss-Apollyon-8B-heretic.i1-Q4_K_M',
+  modelPrompt: process.env.GMSTR_MODEL_PROMPT ?? 'grok-oss-Revenant-8B.i1-Q4_K_M',
+  // the analyst writes the report; the audit (always llmModel) checks it
+  modelAnalyst: process.env.GMSTR_MODEL_ANALYST ?? process.env.LLM_MODEL ?? 'Ministral-3-8B-Instruct-2512-Q4_K_M',
   confyctl: process.env.CONFYCTL ?? join(homedir(), '.local/bin/confyctl'),
   dumclawConfig: join(homedir(), '.config/dumclaw/config.toml'),
   stateFile: process.env.GMSTR_STATE ?? join(homedir(), '.dumclaw/gmstr_state.json'),
@@ -100,6 +108,11 @@ export function secretKeyOf(nsec: string): Uint8Array {
   throw new Error(`unexpected nsec payload length ${d.length}`);
 }
 
+/** The hex pubkey the report is published under (the agent key unless signing via the bunker). */
+export async function posterHex(): Promise<string> {
+  return process.env.GMSTR_SIGN === 'bunker' ? hexOf(CONFIG.publishAs) : getPublicKey(await loadSecretKey());
+}
+
 export async function loadSecretKey(): Promise<Uint8Array> {
   const fromEnv = process.env.GMSTR_PUBLISH_NSEC;
   if (fromEnv) return secretKeyOf(fromEnv);
@@ -139,7 +152,33 @@ export async function saveState(s: GmstrState) {
 // ---------------------------------------------------------------------------
 export const pool = new SimplePool();
 
+// GMSTR_SNAPSHOT=<file> freezes the relay data: the first run stores every
+// query's answer, later runs replay it, so models can be compared on exactly
+// the same notes. `until` is "now" and changes every run, so it is not part of
+// the key.
+const SNAPSHOT = process.env.GMSTR_SNAPSHOT;
+let snapshot: Record<string, any[]> | null = null;
+const snapKey = (filter: any) => JSON.stringify({ ...filter, until: undefined });
+
 export async function query(filter: any, ms = 9000): Promise<any[]> {
+  if (SNAPSHOT && !snapshot) {
+    try {
+      snapshot = JSON.parse(readFileSync(SNAPSHOT, 'utf8'));
+    } catch {
+      snapshot = {};
+    }
+  }
+  const key = SNAPSHOT ? snapKey(filter) : '';
+  if (snapshot && key in snapshot) return snapshot[key];
+  const out = await fetchLive(filter, ms);
+  if (snapshot) {
+    snapshot[key] = out;
+    writeFileSync(SNAPSHOT!, JSON.stringify(snapshot));
+  }
+  return out;
+}
+
+async function fetchLive(filter: any, ms: number): Promise<any[]> {
   const out: any[] = [];
   await new Promise<void>((resolve) => {
     const sub = pool.subscribe(CONFIG.relays, filter, {
@@ -179,6 +218,19 @@ export async function resolveWebOfTrust(): Promise<string[]> {
   );
   if (!uniq.includes(sourceHex)) uniq.unshift(sourceHex);
   return uniq.slice(0, CONFIG.followLimit);
+}
+
+/**
+ * GMSTR_LATEST=<n>: skip the web of trust and the window and take the n newest
+ * kind-1 notes from the configured relay(s). For testing against one relay.
+ */
+export const LATEST = Number(process.env.GMSTR_LATEST ?? 0);
+
+export async function collectLatest(n = LATEST): Promise<VisualEvent[]> {
+  const events = await query({ kinds: [1], limit: n }, 12000);
+  const byId = new Map<string, VisualEvent>();
+  for (const e of events) if (!byId.has(e.id)) byId.set(e.id, e as unknown as VisualEvent);
+  return [...byId.values()].sort((a, b) => b.created_at - a.created_at).slice(0, n);
 }
 
 export async function collectNotes(
@@ -329,6 +381,14 @@ export function analyse(notes: VisualEvent[], context: EngagementContext): Gmstr
 // ---------------------------------------------------------------------------
 // the local model
 // ---------------------------------------------------------------------------
+function modelFor(label: string): string {
+  if (process.env.GMSTR_SINGLE_MODEL) return CONFIG.llmModel;
+  if (label.startsWith('voice')) return CONFIG.modelVoice;
+  if (label.startsWith('prompt')) return CONFIG.modelPrompt;
+  if (label === 'analyst') return CONFIG.modelAnalyst;
+  return CONFIG.llmModel;
+}
+
 export async function askLocalModel(
   system: string,
   user: string,
@@ -341,16 +401,49 @@ export async function askLocalModel(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      model: CONFIG.llmModel,
+      model: modelFor(label),
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user },
       ],
       max_tokens: maxTokens,
       temperature,
+      // thinking models (Qwen3) spend the whole small token budget on hidden reasoning
+      chat_template_kwargs: { enable_thinking: false },
       // llama.cpp: drop tokens under minP x the top token's probability, so a
       // hot temperature stays wild without turning into word salad
       ...(minP !== undefined && { min_p: minP }),
+    }),
+    signal: AbortSignal.timeout(240_000),
+  });
+  if (!res.ok) throw new Error(`llm http ${res.status}`);
+  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+  const text = data.choices?.[0]?.message?.content ?? '';
+  say(`${label}: ${text.replace(/\s+/g, ' ').slice(0, 220)}`);
+  return text;
+}
+
+export interface ChatTurn {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+/** Multi-turn chat with the local model, for steps that need a conversation. */
+export async function chatLocalModel(
+  messages: ChatTurn[],
+  label: string,
+  maxTokens = 200,
+  temperature = 0.3,
+): Promise<string> {
+  const res = await fetch(`${CONFIG.llmUrl}/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: modelFor(label),
+      messages,
+      max_tokens: maxTokens,
+      temperature,
+      chat_template_kwargs: { enable_thinking: false },
     }),
     signal: AbortSignal.timeout(240_000),
   });
@@ -496,18 +589,44 @@ export async function signWithBunker(template: {
 }
 
 /** Sign the Jester Report through the bunker and publish it. */
-export async function publishReport(content: string, tags: string[][]): Promise<string> {
-  const event = await signWithBunker({
-    kind: 1,
-    content,
-    created_at: Math.floor(Date.now() / 1000),
-    tags,
+/** Send one event to a relay and wait for its OK; resolves with the relay's verdict. */
+function sendToRelay(url: string, event: unknown): Promise<{ url: string; ok: boolean; why: string }> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok: boolean, why: string, ws?: WebSocket) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        ws?.close();
+      } catch {}
+      resolve({ url, ok, why });
+    };
+    const timer = setTimeout(() => finish(false, 'no answer in 10s'), 10_000);
+    const ws = new WebSocket(url);
+    ws.onopen = () => ws.send(JSON.stringify(['EVENT', event]));
+    ws.onmessage = (m) => {
+      const d = JSON.parse(String(m.data));
+      if (d[0] === 'OK') finish(!!d[2], d[3] ?? '', ws);
+    };
+    ws.onerror = () => finish(false, 'connection error', ws);
   });
+}
+
+// The Jester Report is Jester's own account: signed with the agent key, no
+// bunker, so a phone that is off or restarting can no longer stop the post.
+// GMSTR_SIGN=bunker brings the old signing-as-the-source path back.
+export async function publishReport(content: string, tags: string[][]): Promise<string> {
+  const template = { kind: 1, content, created_at: Math.floor(Date.now() / 1000), tags };
+  const event =
+    process.env.GMSTR_SIGN === 'bunker'
+      ? await signWithBunker(template)
+      : finalizeEvent(template, await loadSecretKey());
   say(`publishing as ${nip19.npubEncode(event.pubkey)} to ${CONFIG.relays.length} relays`);
-  const results = await Promise.allSettled(
-    CONFIG.relays.map((r) => pool.publish([r], event)),
-  );
-  const ok = results.filter((r) => r.status === 'fulfilled').length;
+  // a relay only counts when it answers OK: a call that did not throw proves nothing
+  const results = await Promise.all(CONFIG.relays.map((r) => sendToRelay(r, event)));
+  for (const r of results) say(`  ${r.ok ? 'accepted' : 'REJECTED'} ${r.url}${r.why ? ` (${r.why})` : ''}`);
+  const ok = results.filter((r) => r.ok).length;
   say(`published on ${ok}/${CONFIG.relays.length} relays`);
   if (ok === 0) throw new Error('no relay accepted the note');
   return event.id;

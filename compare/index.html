@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jester model comparison</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --card: #ffffff; --ink: #1c1b1a; --mute: #6b6862; --line: #e3e0d9;
+    --accent: #b4540a; --win: #e8f3e6; --winline: #4c8b45; --bad: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151413; --card: #1e1d1b; --ink: #ece9e3; --mute: #9a968d; --line: #33312d;
+      --accent: #e89a55; --win: #1f2e1d; --winline: #6cb363; --bad: #f2827b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line); padding: 12px 16px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; }
+  button { font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .spacer { flex: 1; }
+  .hint { color: var(--mute); font-size: 13px; }
+  main { padding: 16px; max-width: 1500px; margin: 0 auto; }
+  .grid { display: grid; gap: 16px; }
+  .grid.cols { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .card h2 { margin: 0 0 4px; font-size: 15px; word-break: break-all; }
+  .meta { color: var(--mute); font-size: 13px; margin-bottom: 12px; }
+  h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--mute); margin: 16px 0 6px; }
+  img.render { width: 100%; border-radius: 8px; border: 1px solid var(--line); display: block; }
+  .prompt { font-size: 13px; color: var(--mute); }
+  ol.drafts { margin: 0; padding-left: 20px; }
+  ol.drafts li { margin: 0 0 8px; padding: 6px 8px; border-radius: 6px; }
+  ol.drafts li.win { background: var(--win); outline: 1px solid var(--winline); }
+  .err { color: var(--bad); white-space: pre-wrap; font-size: 12px; }
+  .pill { display: inline-block; padding: 1px 8px; border: 1px solid var(--line); border-radius: 99px; font-size: 12px; margin-right: 4px; }
+  table { border-collapse: collapse; font-size: 13px; }
+  td, th { border: 1px solid var(--line); padding: 4px 10px; text-align: center; }
+  th { color: var(--mute); font-weight: 500; }
+  .sim { margin-top: 24px; }
+  .sim .tables { display: flex; flex-wrap: wrap; gap: 24px; }
+  pre { white-space: pre-wrap; font: 13px/1.5 ui-monospace, monospace; margin: 0; }
+  .empty { padding: 48px 16px; text-align: center; color: var(--mute); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Jester model comparison</h1>
+  <span id="tabs"></span>
+  <span class="spacer"></span>
+  <button id="view-one" aria-pressed="true">One at a time</button>
+  <button id="view-all" aria-pressed="false">Side by side</button>
+  <span class="hint">← → to cycle, G for grid</span>
+</header>
+<main>
+  <div id="stage"></div>
+  <section class="sim" id="sim"></section>
+</main>
+<script src="data.js"></script>
+<script>
+  const runs = window.RUNS || [];
+  let idx = 0, grid = false;
+  const $ = (s) => document.querySelector(s);
+  const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const short = (m) => m.replace(/-?Q4_K_M$/, '').replace(/\.i1$/, '').replace(/^mlabonne_/, '');
+
+  const words = (t) => new Set((String(t).toLowerCase().match(/[a-z0-9']{3,}/g) || []));
+  const jaccard = (a, b) => {
+    const A = words(a), B = words(b);
+    if (!A.size || !B.size) return null;
+    let n = 0; A.forEach((w) => B.has(w) && n++);
+    return n / (A.size + B.size - n);
+  };
+
+  function card(r) {
+    const key = r.report.match(/KEY POINTS:\**\s*([\s\S]*?)\n\s*\**SUMMARY/i)?.[1]?.replace(/\*/g, '').trim() || '';
+    const drafts = (r.drafts || []).map((d) =>
+      `<li class="${d === r.voice ? 'win' : ''}">${esc(d)}</li>`).join('');
+    return `
+      <article class="card">
+        <h2>${esc(short(r.model))}</h2>
+        <div class="meta">${r.ok ? 'ok' : '<span class="err">failed</span>'} · ${r.seconds}s total
+          ${r.judged ? '· judged' : '· not judged'}</div>
+        ${r.ok ? '' : `<pre class="err">${esc(r.error)}</pre>`}
+        ${r.image ? `<img class="render" src="${esc(r.image)}" alt="render by ${esc(short(r.model))}">` : ''}
+        <h3>Image prompt</h3><div class="prompt">${esc(r.prompt) || '—'}</div>
+        ${r.audited ? `<h3>Audit <span class="hint">(Mistral checked the analyst)</span></h3><p>Cut or fixed: ${esc(r.removed) || 'nothing'}</p>${r.analystSummary && r.analystSummary !== r.summary ? `<p class="prompt">Analyst wrote: ${esc(r.analystSummary)}</p>` : ''}` : ''}
+        <h3>Analysis</h3>
+        <div>${['tone', 'theme', 'subject'].map((k) => r[k] ? `<span class="pill">${k}: ${esc(r[k])}</span>` : '').join('')}</div>
+        <p>${esc(r.summary) || '—'}</p>
+        ${key ? `<h3>Key points</h3><pre>${esc(key)}</pre>` : ''}
+        <h3>Jester drafts <span class="hint">(green = chosen)</span></h3>
+        ${drafts ? `<ol class="drafts">${drafts}</ol>` : '—'}
+        <h3>Final post</h3><pre>${esc(r.post) || '—'}</pre>
+      </article>`;
+  }
+
+  function simTable(title, field) {
+    const rows = runs.map((a) => `<tr><th>${esc(short(a.model))}</th>${runs.map((b) => {
+      if (a === b) return '<td>—</td>';
+      const v = jaccard(a[field], b[field]);
+      return `<td>${v == null ? '–' : Math.round(v * 100) + '%'}</td>`;
+    }).join('')}</tr>`).join('');
+    return `<div><h3>${title}</h3><table><tr><th></th>${runs.map((r) => `<th>${esc(short(r.model))}</th>`).join('')}</tr>${rows}</table></div>`;
+  }
+
+  function render() {
+    $('#tabs').innerHTML = runs.map((r, i) =>
+      `<button data-i="${i}" aria-pressed="${!grid && i === idx}">${esc(short(r.model))}</button>`).join(' ');
+    $('#view-one').setAttribute('aria-pressed', !grid);
+    $('#view-all').setAttribute('aria-pressed', grid);
+    if (!runs.length) {
+      $('#stage').innerHTML = '<div class="empty">No results yet. The runs fill this page in as each model finishes — reload in a few minutes.</div>';
+      $('#sim').innerHTML = '';
+      return;
+    }
+    $('#stage').innerHTML = grid
+      ? `<div class="grid cols">${runs.map(card).join('')}</div>`
+      : `<div class="grid">${card(runs[idx])}</div>`;
+    $('#sim').innerHTML = runs.length > 1
+      ? `<h3>How similar are the outputs? (shared words, 0–100%)</h3><div class="tables">${simTable('Summary', 'summary')}${simTable('Image prompt', 'prompt')}${simTable('Chosen joke', 'voice')}</div>`
+      : '';
+  }
+
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.i) { idx = +b.dataset.i; grid = false; }
+    else if (b.id === 'view-one') grid = false;
+    else if (b.id === 'view-all') grid = true;
+    render();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (!runs.length) return;
+    if (e.key === 'ArrowRight') { idx = (idx + 1) % runs.length; grid = false; render(); }
+    if (e.key === 'ArrowLeft') { idx = (idx - 1 + runs.length) % runs.length; grid = false; render(); }
+    if (e.key.toLowerCase() === 'g') { grid = !grid; render(); }
+  });
+  render();
+</script>
+</body>
+</html>
