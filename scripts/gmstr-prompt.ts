@@ -7,7 +7,7 @@
  * report. That is the point: the prompt is a separate artefact from the
  * analysis, so it cannot bleed into the published post.
  *
- *   bun run scripts/gmstr-prompt.ts --mode gm
+ *   pnpm exec tsx scripts/gmstr-prompt.ts --mode gm
  */
 
 import { mkdir, readFile, writeFile } from 'node:fs/promises';

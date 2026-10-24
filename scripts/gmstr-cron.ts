@@ -13,8 +13,8 @@
  * the note - that was the whole point of splitting the runs. Steps 1-3 need
  * the LLM, so they all run before confyctl takes the GPU for the render.
  *
- *   bun run scripts/gmstr-cron.ts --mode gm
- *   bun run scripts/gmstr-cron.ts --mode gm --dry-run
+ *   pnpm exec tsx scripts/gmstr-cron.ts --mode gm
+ *   pnpm exec tsx scripts/gmstr-cron.ts --mode gm --dry-run
  */
 
 import { spawn } from 'node:child_process';
@@ -55,6 +55,11 @@ function run(cmd: string, args: string[]): Promise<{ code: number; out: string }
   });
 }
 
+/** Run a sibling script under this same node, TypeScript through tsx. */
+function runTs(script: string, args: string[]): Promise<{ code: number; out: string }> {
+  return run(process.execPath, ['--import', 'tsx', script, ...args]);
+}
+
 /** Pull a JSON blob out of a run's stdout between the --- markers. */
 function extract<T>(out: string, tag: string): T | null {
   const m = out.match(new RegExp(`---${tag}---\\n([\\s\\S]*?)\\n---END---`));
@@ -69,14 +74,11 @@ function extract<T>(out: string, tag: string): T | null {
 async function main() {
   say(`gm/gn cycle - mode ${MODE} ${dryRun ? '(DRY RUN - no publish)' : '(PUBLISH)'}`);
 
-  const bun = process.env.BUN_BIN ?? join(process.env.HOME ?? '/home/jester', '.bun/bin/bun');
   const scripts = dirname(fileURLToPath(import.meta.url));
 
   // ---- run 1: the analyst ------------------------------------------------
   say('--- run 1/4: analyst');
-  const analyst = await run(bun, [
-    'run',
-    join(scripts, 'gmstr-analyst.ts'),
+  const analyst = await runTs(join(scripts, 'gmstr-analyst.ts'), [
     `--mode=${MODE}`,
   ]);
   process.stdout.write(analyst.out);
@@ -102,10 +104,8 @@ async function main() {
   let auditRemoved = '';
   if (process.env.GMSTR_AUDIT) {
     say('--- run 1b: audit');
-    const audit = await run(bun, [
-      'run',
-      join(scripts, 'gmstr-audit.ts'),
-      `--mode=${MODE}`,
+    const audit = await runTs(join(scripts, 'gmstr-audit.ts'), [
+    `--mode=${MODE}`,
       `--report=${report.path}`,
       `--notes=${report.notesPath}`,
     ]);
@@ -120,16 +120,14 @@ async function main() {
   }
 
   // ---- the pick: the most engaging reply, shared by the image and the joke ----
-  const picker = await run(bun, ['run', join(scripts, 'gmstr-pick.ts'), `--mode=${MODE}`]);
+  const picker = await runTs(join(scripts, 'gmstr-pick.ts'), [`--mode=${MODE}`]);
   process.stdout.write(picker.out);
   const picked = extract<{ path: string }>(picker.out, 'PICK');
   if (!picked) say('no reply to roast - image and voice use the plain report');
 
   // ---- run 2: the prompt builder ----------------------------------------
   say('--- run 2/4: prompt builder');
-  const builder = await run(bun, [
-    'run',
-    join(scripts, 'gmstr-prompt.ts'),
+  const builder = await runTs(join(scripts, 'gmstr-prompt.ts'), [
     `--mode=${MODE}`,
     `--report=${report.path}`,
     ...(picked ? [`--pick=${picked.path}`] : []),
@@ -150,10 +148,8 @@ async function main() {
   const happenings =
     report.report.match(/KEY POINTS:\**\s*([\s\S]*?)\n\s*\**SUMMARY/i)?.[1]?.replace(/\*/g, '').trim() || commentary;
   if (commentary) {
-    const voice = await run(bun, [
-      'run',
-      join(scripts, 'gmstr-voice.ts'),
-      `--mode=${MODE}`,
+    const voice = await runTs(join(scripts, 'gmstr-voice.ts'), [
+    `--mode=${MODE}`,
       `--summary=${happenings}`,
       ...(picked ? [`--pick=${picked.path}`] : []),
     ]);
@@ -163,10 +159,8 @@ async function main() {
       commentary = voiced.voice;
       // run 3b: the judge picks the best of the drafts
       if (picked && voiced.drafts?.length > 1) {
-        const judge = await run(bun, [
-          'run',
-          join(scripts, 'gmstr-judge.ts'),
-          `--pick=${picked.path}`,
+        const judge = await runTs(join(scripts, 'gmstr-judge.ts'), [
+    `--pick=${picked.path}`,
           `--summary=${report.summary}`,
           `--drafts=${JSON.stringify(voiced.drafts)}`,
         ]);

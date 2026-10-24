@@ -5,7 +5,7 @@
  * the headless cron worker (scripts/gmstr-cron.ts) share ONE source of
  * truth - the cron must produce the same prompt the UI would have.
  *
- * No React, no browser globals: this module runs in the app AND in bun.
+ * No React, no browser globals: this module runs in the app AND under node (tsx).
  */
 
 import { nip19 } from 'nostr-tools';

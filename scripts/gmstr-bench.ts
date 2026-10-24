@@ -6,7 +6,7 @@
  * Output is the drafts side by side, for a human to read - the 8B judge is not
  * trusted for this.
  *
- *   bun run scripts/gmstr-bench.ts --models=a,b,c --picks=p1.json,p2.json,p3.json
+ *   pnpm exec tsx scripts/gmstr-bench.ts --models=a,b,c --picks=p1.json,p2.json,p3.json
  */
 
 import { readFile, writeFile } from 'node:fs/promises';
@@ -20,14 +20,13 @@ const picks = arg('picks').split(',').filter(Boolean);
 const summary = arg('summary') || 'x';
 const out = arg('out') || '/tmp/gmstr-bench.md';
 const voice = join(dirname(fileURLToPath(import.meta.url)), 'gmstr-voice.ts');
-const bun = join(process.env.HOME ?? '', '.bun/bin/bun');
 
 const results: Record<string, string[][]> = {};
 for (const model of models) {
   console.log(`\n=== ${model}`);
   results[model] = [];
   for (const pick of picks) {
-    const r = spawnSync(bun, ['run', voice, '--mode=gm', `--summary=${summary}`, `--pick=${pick}`], {
+    const r = spawnSync(process.execPath, ['--import', 'tsx', voice, '--mode=gm', `--summary=${summary}`, `--pick=${pick}`], {
       env: { ...process.env, LLM_MODEL: model },
       encoding: 'utf8',
       timeout: 600_000,

@@ -6,7 +6,7 @@
  * each draft gets its own short chat as a comedy editor - a one-line reason,
  * a verdict on invented facts, a score - and the code picks the winner.
  *
- *   bun run scripts/gmstr-judge.ts --mode gm --pick=<pick.json> --drafts=<json array>
+ *   pnpm exec tsx scripts/gmstr-judge.ts --mode gm --pick=<pick.json> --drafts=<json array>
  */
 
 import { readFile } from 'node:fs/promises';

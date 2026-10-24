@@ -8,7 +8,7 @@
  * Every setup replays the same frozen relay data (compare/snapshot-*.json,
  * filled by the first run), so differences are the models and the steps.
  *
- *   bun run scripts/gmstr-compare.ts --presets=mistral-only,split,revenant-audited
+ *   pnpm exec tsx scripts/gmstr-compare.ts --presets=mistral-only,split,revenant-audited
  *   --relay=wss://nostr.mom --latest=40   the latest 40 notes of one relay
  *   --keep                                rerun only these, keep the other results
  */
@@ -20,7 +20,6 @@ import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (k: string) => process.argv.find((a) => a.startsWith(`--${k}=`))?.slice(k.length + 3) ?? '';
-const bun = join(process.env.HOME ?? '', '.bun/bin/bun');
 
 const MISTRAL = 'Ministral-3-8B-Instruct-2512-Q4_K_M';
 const REVENANT = 'grok-oss-Revenant-8B.i1-Q4_K_M';
@@ -59,7 +58,7 @@ for (const name of names) {
   if (!preset) throw new Error(`unknown preset ${name}`);
   console.log(`\n=== ${preset.label}`);
   const t0 = Date.now();
-  const r = spawnSync(bun, ['run', join(root, 'scripts/gmstr-cron.ts'), '--mode=gm', '--dry-run'], {
+  const r = spawnSync(process.execPath, ['--import', 'tsx', join(root, 'scripts/gmstr-cron.ts'), '--mode=gm', '--dry-run'], {
     env: {
       ...process.env,
       ...preset.env,

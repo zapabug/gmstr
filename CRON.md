@@ -86,9 +86,9 @@ whole token budget on hidden reasoning).
 ## Running it
 
 ```sh
-bun run scripts/gmstr-cron.ts --mode gm            # morning Jester Report
-bun run scripts/gmstr-cron.ts --mode gn            # evening post
-bun run scripts/gmstr-cron.ts --mode gm --dry-run  # everything but publish
+pnpm exec tsx scripts/gmstr-cron.ts --mode gm            # morning Jester Report
+pnpm exec tsx scripts/gmstr-cron.ts --mode gn            # evening post
+pnpm exec tsx scripts/gmstr-cron.ts --mode gm --dry-run  # everything but publish
 ```
 
 ## The bunker (optional)
@@ -98,8 +98,8 @@ path: gmstr's own NIP-46 client key, paired once with the bunker of
 `GMSTR_PUBLISH_AS` (`~/.config/gmstr/bunker.json`, mode 600, outside the repo).
 
 ```sh
-bun run scripts/gmstr-bunker.ts pair 'bunker://...'   # approve on the phone
-bun run scripts/gmstr-bunker.ts test                  # signs a test note, publishes nothing
+pnpm exec tsx scripts/gmstr-bunker.ts pair 'bunker://...'   # approve on the phone
+pnpm exec tsx scripts/gmstr-bunker.ts test                  # signs a test note, publishes nothing
 ```
 
 `pair` refuses to save unless the bunker signs as `GMSTR_PUBLISH_AS`. In bunker
@@ -131,7 +131,7 @@ down fires once when it comes back. Each run has `nice 5` and a 15 minute limit.
 
 ```sh
 cat ~/.dumclaw/cron_jobs.json                   # next_run, last_result
-bun run scripts/gmstr-cron.ts --mode gn         # run one by hand
+pnpm exec tsx scripts/gmstr-cron.ts --mode gn         # run one by hand
 ```
 
 Jester's only part in gmstr is the key that signs the Blossom upload.

@@ -9,7 +9,7 @@
  * image prompt or the image), the prompt is two lines, and it runs hot so it
  * riffs instead of reciting.
  *
- *   bun run scripts/gmstr-voice.ts --mode gm --summary="..."
+ *   pnpm exec tsx scripts/gmstr-voice.ts --mode gm --summary="..."
  */
 
 import { mkdir, readFile, writeFile } from 'node:fs/promises';

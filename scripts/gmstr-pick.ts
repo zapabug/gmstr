@@ -6,7 +6,7 @@
  * posts - together with the post it answers. The voice makes fun of that
  * exchange instead of rephrasing the analyst's topic keywords.
  *
- *   bun run scripts/gmstr-pick.ts --mode gm
+ *   pnpm exec tsx scripts/gmstr-pick.ts --mode gm
  *
  * Exit 3 when nothing in the window got any reaction (the voice then falls
  * back to the plain summary).

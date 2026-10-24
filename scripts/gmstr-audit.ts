@@ -6,7 +6,7 @@
  * (Revenant); the auditor is the careful one (llmModel, Mistral). It never
  * sees the image or the jokes, only the notes and the report.
  *
- *   bun run scripts/gmstr-audit.ts --mode gm --report=<report.md> --notes=<notes.txt>
+ *   pnpm exec tsx scripts/gmstr-audit.ts --mode gm --report=<report.md> --notes=<notes.txt>
  */
 
 import { mkdir, readFile, writeFile } from 'node:fs/promises';

@@ -14,7 +14,7 @@
  * the analysis and the prompt in separate runs is what stops the image prompt
  * from leaking into the published note.
  *
- *   bun run scripts/gmstr-analyst.ts --mode gm
+ *   pnpm exec tsx scripts/gmstr-analyst.ts --mode gm
  */
 
 import { mkdir, writeFile } from 'node:fs/promises';

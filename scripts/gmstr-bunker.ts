@@ -5,8 +5,8 @@
  * GMSTR_PUBLISH_AS) through his bunker, never with a key on this machine.
  * gmstr gets its own NIP-46 client key, separate from dumclaw's sudo pairing.
  *
- *   bun run scripts/gmstr-bunker.ts pair 'bunker://...'   # once; approve on the phone
- *   bun run scripts/gmstr-bunker.ts test                  # signs a test note, publishes nothing
+ *   pnpm exec tsx scripts/gmstr-bunker.ts pair 'bunker://...'   # once; approve on the phone
+ *   pnpm exec tsx scripts/gmstr-bunker.ts test                  # signs a test note, publishes nothing
  *
  * For the 07:30 / 22:30 runs to work unattended, the bunker must auto-approve
  * sign_event kind 1 for this client.
