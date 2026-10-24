@@ -1,0 +1,6 @@
+{
+  "name": "gmstr",
+  "short_name": "gmstr",
+  "start_url": "/",
+  "display": "standalone"
+}

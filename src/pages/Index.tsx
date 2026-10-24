@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSeoMeta } from '@unhead/react';
 import { useQuery } from '@tanstack/react-query';
-import { type NostrEvent, type NostrMetadata } from '@nostrify/nostrify';
+import { type NostrEvent } from '@nostrify/nostrify';
 import { useNostr } from '@nostrify/react';
 import { nip19 } from 'nostr-tools';
 import { LoginArea } from '@/components/auth/LoginArea';
@@ -23,42 +23,20 @@ import { useToast } from '@/hooks/useToast';
 import { cn } from '@/lib/utils';
 
 import {
-  analyzeSentiment,
-  buildPrompt,
   buildSynthesisPrompt,
-  computeEngagementStats,
   determineSentimentDecision,
   extractTopics,
-  pickCameraStyle,
   synthesizeVisual,
   SENTIMENT_BADGE_CLASSES,
   SENTIMENT_GLOWS,
-  SENTIMENT_PALETTES,
-  SENTIMENT_STYLES,
   DECISION_MATRIX,
   CAMERA_STYLES,
-  EUFORIC_STYLES,
   INTENSITY_LABELS,
-  POSITIVE_EMOJI_THRESHOLD,
   EUFORIC_ZAP_THRESHOLD,
-  POSITIVE_ZAP_THRESHOLD,
-  HIGH_ENGAGEMENT_THRESHOLD,
-  EUFORIC_ENGAGEMENT_THRESHOLD,
-  GM_PATTERNS,
-  MEDIA_EXTENSIONS,
-  NEGATIVE_DOMAINS,
   GM_MESSAGE,
   GN_MESSAGE,
-  normalizeTopic,
-  hasMedia,
-  containsGreeting,
-  containsLinks,
-  isHeavyPromo,
   countEmojis,
-  isMostlyLinks,
-  isHeavyRepost,
   parseZapRequestAmount,
-  shortenNpub,
   canExportNotes,
   resolveDisplayName,
   getAuthorFallback,
@@ -70,18 +48,14 @@ import {
   sanitizeContent,
   isGmGn,
   type CameraStyle,
-  type DecisionRule,
   type EngagementContext,
   type EngagementStats,
   type EventBundle,
   type ExportedNote,
   type ExportPayload,
   type ScheduledPostType,
-  type SentimentDecision,
-  type SentimentIntensity,
   type SentimentLabel,
   type SentimentSource,
-  type VisualPrompt,
 } from '@/lib/visual';
 
 const Index = () => {
@@ -342,9 +316,6 @@ const Index = () => {
 
   const prompt = useMemo(() => {
     const sentiment = analysis.leadingSentiment;
-    const topic = analysis.primaryTopic;
-    const style = analysis.style;
-    const palette = analysis.palette;
     const basePrompt = buildSynthesisPrompt(analysis.synthesis, '');
     const intensityHint =
       sentiment === 'Euforic'
@@ -467,7 +438,7 @@ const Index = () => {
   };
 
   useEffect(() => {
-    const { nextRun: next, nextRunLocal } = computeNextSchedule(
+    const { nextRunLocal } = computeNextSchedule(
       timeZone,
       gmTime,
       gnTime,

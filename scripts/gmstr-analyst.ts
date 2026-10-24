@@ -148,7 +148,7 @@ async function main() {
   // The orchestrator reads the report from stdout as KEY: value lines.
   const clean = (s: string) =>
     s
-      .replace(/^\s*[*_#>\-]+\s*/gm, '')
+      .replace(/^\s*[*_#>-]+\s*/gm, '')
       .replace(/[*_`"'“”]/g, '')
       .replace(/\s+/g, ' ')
       .trim();

@@ -12,7 +12,7 @@
 import { readFile } from 'node:fs/promises';
 
 import { contextFor } from './lib/gmstr-context';
-import { CONFIG, chatLocalModel, say, shutdown, type ChatTurn } from './lib/gmstr-core';
+import { chatLocalModel, say, shutdown, type ChatTurn } from './lib/gmstr-core';
 
 const SYSTEM = [
   'You are a ruthless comedy editor for a satirical account.',

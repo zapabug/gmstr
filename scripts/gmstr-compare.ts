@@ -48,8 +48,20 @@ const block = <T>(out: string, tag: string): T | null => {
   }
 };
 
+// what the child run prints between ---TAG--- markers; only the fields read below
+interface Block {
+  tone?: string;
+  theme?: string;
+  subject?: string;
+  summary?: string;
+  report?: string;
+  removed?: string;
+  drafts?: string[];
+  voice?: string;
+}
+
 // --keep: rerun only the setups given and keep the other results in data.js
-const runs: any[] = process.argv.includes('--keep')
+const runs: { model: string }[] = process.argv.includes('--keep')
   ? JSON.parse(readFileSync(join(root, 'compare/data.js'), 'utf8').replace(/^[^[]*/, '').replace(/;\s*$/, ''))
   : [];
 
@@ -71,10 +83,10 @@ for (const name of names) {
     maxBuffer: 64 * 1024 * 1024,
   });
   const out = (r.stdout ?? '') + (r.stderr ?? '');
-  const report = block<any>(out, 'REPORT');
-  const voice = block<any>(out, 'VOICE');
-  const judge = block<any>(out, 'JUDGE');
-  const audit = block<any>(out, 'AUDIT');
+  const report = block<Block>(out, 'REPORT');
+  const voice = block<Block>(out, 'VOICE');
+  const judge = block<Block>(out, 'JUDGE');
+  const audit = block<Block>(out, 'AUDIT');
   const image = out.match(/\[gmstr\] image: (.+)/)?.[1]?.trim();
   let img = '';
   if (image) {

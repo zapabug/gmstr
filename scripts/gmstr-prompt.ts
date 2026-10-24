@@ -86,7 +86,7 @@ async function main() {
   // The local model likes markdown; this string goes straight into a
   // text-to-image prompt where '**' and '*' become literal noise.
   prompt = prompt
-    .replace(/^\s*[*_#>\-]+\s*/gm, '')
+    .replace(/^\s*[*_#>-]+\s*/gm, '')
     .replace(/[*_`"'“”]/g, '')
     .replace(/\s+/g, ' ')
     .trim();

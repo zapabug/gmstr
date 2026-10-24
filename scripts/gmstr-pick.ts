@@ -59,12 +59,12 @@ async function main() {
 
   const notes = LATEST ? await collectLatest() : await collectNotes(await resolveWebOfTrust(), since, now);
   const replies = notes
-    .filter((n: any) => n.tags.some((t: string[]) => t[0] === 'e') && clean(n.content).length > 15)
+    .filter((n) => n.tags.some((t: string[]) => t[0] === 'e') && clean(n.content).length > 15)
     .slice(0, 300);
   say(`${replies.length} replies in the window`);
   if (!replies.length) shutdown(3);
 
-  const ctx = await buildEngagementContext(replies.map((r: any) => r.id));
+  const ctx = await buildEngagementContext(replies.map((r) => r.id));
   // zaps > replies > reactions > reposts
   const score = (id: string) =>
     (ctx.zapTotals.get(id) ?? 0) +
@@ -74,7 +74,7 @@ async function main() {
     (ctx.repostCounts.get(id) ?? 0);
 
   const ranked = replies
-    .map((r: any) => ({ r, s: score(r.id) }))
+    .map((r) => ({ r, s: score(r.id) }))
     .filter((x) => x.s > 0)
     .sort((a, b) => b.s - a.s);
   if (!ranked.length) {

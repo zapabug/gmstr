@@ -13,12 +13,12 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { SimplePool, finalizeEvent, generateSecretKey, getPublicKey, nip19, verifyEvent } from 'nostr-tools';
+import type { Event, Filter } from 'nostr-tools';
 import { BunkerSigner, parseBunkerInput } from 'nostr-tools/nip46';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
 import { BlossomUploader } from '@nostrify/nostrify/uploaders';
 
 import {
-  SENTIMENT_PALETTES,
   determineSentimentDecision,
   extractTopics,
   parseZapRequestAmount,
@@ -157,10 +157,10 @@ export const pool = new SimplePool();
 // the same notes. `until` is "now" and changes every run, so it is not part of
 // the key.
 const SNAPSHOT = process.env.GMSTR_SNAPSHOT;
-let snapshot: Record<string, any[]> | null = null;
-const snapKey = (filter: any) => JSON.stringify({ ...filter, until: undefined });
+let snapshot: Record<string, Event[]> | null = null;
+const snapKey = (filter: Filter) => JSON.stringify({ ...filter, until: undefined });
 
-export async function query(filter: any, ms = 9000): Promise<any[]> {
+export async function query(filter: Filter, ms = 9000): Promise<Event[]> {
   if (SNAPSHOT && !snapshot) {
     try {
       snapshot = JSON.parse(readFileSync(SNAPSHOT, 'utf8'));
@@ -178,8 +178,8 @@ export async function query(filter: any, ms = 9000): Promise<any[]> {
   return out;
 }
 
-async function fetchLive(filter: any, ms: number): Promise<any[]> {
-  const out: any[] = [];
+async function fetchLive(filter: Filter, ms: number): Promise<Event[]> {
+  const out: Event[] = [];
   await new Promise<void>((resolve) => {
     const sub = pool.subscribe(CONFIG.relays, filter, {
       maxWait: Math.max(1000, ms - 2500),
@@ -267,7 +267,7 @@ export async function buildEngagementContext(noteIds: string[]): Promise<Engagem
   if (!noteIds.length) return context;
 
   const CHUNK = 100;
-  const events: any[] = [];
+  const events: Event[] = [];
   for (let i = 0; i < noteIds.length; i += CHUNK) {
     const slice = noteIds.slice(i, i + CHUNK);
     events.push(
@@ -599,7 +599,9 @@ function sendToRelay(url: string, event: unknown): Promise<{ url: string; ok: bo
       clearTimeout(timer);
       try {
         ws?.close();
-      } catch {}
+      } catch {
+        // already closed
+      }
       resolve({ url, ok, why });
     };
     const timer = setTimeout(() => finish(false, 'no answer in 10s'), 10_000);

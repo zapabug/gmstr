@@ -18,15 +18,12 @@
  */
 
 import { spawn } from 'node:child_process';
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
   CONFIG,
-  analyse,
-  buildEngagementContext,
-  collectNotes,
   hexOf,
   loadSecretKey,
   posterHex,
@@ -35,7 +32,6 @@ import {
   publishReport,
   reportContent,
   reportTags,
-  resolveWebOfTrust,
   say,
   saveState,
   shutdown,
@@ -101,7 +97,6 @@ async function main() {
 
   // ---- run 1b: the audit (GMSTR_AUDIT=1) --------------------------------------
   // a wilder analyst model writes the report, the careful one checks it
-  let auditRemoved = '';
   if (process.env.GMSTR_AUDIT) {
     say('--- run 1b: audit');
     const audit = await runTs(join(scripts, 'gmstr-audit.ts'), [
@@ -113,7 +108,6 @@ async function main() {
     const audited = extract<{ path: string; summary: string; removed: string; report: string }>(audit.out, 'AUDIT');
     if (audit.code === 0 && audited) {
       report = { ...report, path: audited.path, summary: audited.summary, report: audited.report };
-      auditRemoved = audited.removed;
     } else {
       say(`audit failed (${audit.code}) - using the analyst report as written`);
     }
