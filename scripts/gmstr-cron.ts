@@ -145,17 +145,16 @@ async function main() {
     const voice = await runTs(join(scripts, 'gmstr-voice.ts'), [
     `--mode=${MODE}`,
       `--summary=${happenings}`,
-      ...(picked ? [`--pick=${picked.path}`] : []),
     ]);
     process.stdout.write(voice.out);
     const voiced = extract<{ path: string; voice: string; drafts: string[] }>(voice.out, 'VOICE');
     if (voice.code === 0 && voiced?.voice) {
       commentary = voiced.voice;
       // run 3b: the judge picks the best of the drafts
-      if (picked && voiced.drafts?.length > 1) {
+      if (voiced.drafts?.length > 1) {
         const judge = await runTs(join(scripts, 'gmstr-judge.ts'), [
-    `--pick=${picked.path}`,
-          `--summary=${report.summary}`,
+          ...(picked ? [`--pick=${picked.path}`] : []),
+          `--summary=${happenings}`,
           `--drafts=${JSON.stringify(voiced.drafts)}`,
         ]);
         process.stdout.write(judge.out);

@@ -38,6 +38,14 @@ off can't stop a post.
    dropped. **Judge** (`gmstr-judge.ts`) then scores each draft in its own
    short chat and picks the best; an invented claim costs 4 points. If either
    step fails, the first draft or the plain summary is posted.
+   **Persona:** Jester is a simple court jester with a knack for talking back -
+   playful, teasing and a little naughty, never blunt or crude, commenting from
+   the court rather than posing as a poster. **Guard rails** (in code, because a hot model ignores prompts): every draft
+   sees the whole list of happenings and must tie at least two together; drafts
+   with hard swearing, first person ("I/my/we"), "bro", a "you", a handle/npub/link, a cut-off ending or a question
+   to the reader are dropped; the pick (two people's words) is never a joke
+   source; the judge subtracts 6 for picking on a person. No clean draft means
+   the plain summary is posted.
 8. **Confy** - the prompt goes to ComfyUI through `confyctl`, which juggles the
    single GPU: LLM out -> ComfyUI in -> LLM back. Never both at once.
 9. **Publish** - the PNG goes to Blossom (through the app's own
