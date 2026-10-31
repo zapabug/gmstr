@@ -96,7 +96,8 @@ const RENDER_SYSTEM = [
   'Rules:',
   '- be specific: say what is in the foreground, the middle and the background',
   '- show the mood through light and body language, never name an emotion list',
-  '- no text, letters, numbers, logos, writing or captions anywhere in the image, and do not mention them',
+  '- no text, letters, numbers, logos, writing or captions anywhere in the image, and do not mention them; never spell out a brand or app name, describe the object instead',
+  '- aim for 80 words: a short prompt gives a generic image',
   '- no preamble, no quotes, no labels, no markdown',
   '',
   'Output exactly:',
@@ -254,7 +255,7 @@ async function main() {
       );
       const candidate = tidyPrompt(text.match(/PROMPT:\s*(.+)$/is)?.[1] ?? text);
       const n = wordCount(candidate);
-      if (n >= 45 && n <= 140 && !(pickText && leaks(candidate, pickText))) prompt = candidate;
+      if (n >= 60 && n <= 140 && !(pickText && leaks(candidate, pickText))) prompt = candidate;
       else say(`render prompt rejected (${n} words${pickText && leaks(candidate, pickText) ? ', leaks the exchange' : ''})`);
     }
     // two bad tries: the scene itself, in the chosen medium, is still better than nothing

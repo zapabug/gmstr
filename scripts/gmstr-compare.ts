@@ -28,6 +28,9 @@ const REVENANT = 'grok-oss-Revenant-8B.i1-Q4_K_M';
 const PRESETS: Record<string, { label: string; env: Record<string, string> }> = {
   'mistral-only': { label: 'A · Mistral for everything', env: { GMSTR_SINGLE_MODEL: '1', LLM_MODEL: MISTRAL } },
   split: { label: 'B · split models, Mistral analyst', env: { LLM_MODEL: MISTRAL } },
+  // same notes, same seed, only the image prompt builder differs
+  'prompt-v1': { label: 'P1 · one-call image prompt', env: { GMSTR_PROMPT_PASSES: '1', CONFYCTL_SEED: '12345' } },
+  'prompt-v2': { label: 'P2 · two-pass image prompt', env: { CONFYCTL_SEED: '12345' } },
   'revenant-audited': {
     label: 'C · split models, Revenant analyst + Mistral audit',
     env: { LLM_MODEL: MISTRAL, GMSTR_MODEL_ANALYST: REVENANT, GMSTR_AUDIT: '1' },
