@@ -37,7 +37,7 @@ export const CONFIG = {
   sourceNpub: process.env.GMSTR_SOURCE_NPUB ?? DEFAULT_SOURCE,
   relays: (
     process.env.GMSTR_RELAYS ??
-    'wss://relay.primal.net,wss://nos.lol,wss://nostr.einundzwanzig.space,wss://relay.damus.io'
+    'wss://relay.primal.net,wss://nos.lol,wss://nostr.mom'
   ).split(','),
   llmUrl: process.env.LLM_URL ?? 'http://127.0.0.1:8081/v1',
   llmModel: process.env.LLM_MODEL ?? 'Ministral-3-8B-Instruct-2512-Q4_K_M',
@@ -389,6 +389,38 @@ function modelFor(label: string): string {
   return CONFIG.llmModel;
 }
 
+const LLM_RETRY_DELAY_MS = 15_000;
+
+/**
+ * POST one chat completion to the local router and return the text.
+ * A 5xx gets one retry after 15 s (the router may be mid model-swap) and its
+ * body is kept in the error, so a failed run says why instead of just "500".
+ */
+async function postChat(label: string, payload: Record<string, unknown>): Promise<string> {
+  for (let attempt = 1; ; attempt++) {
+    const res = await fetch(`${CONFIG.llmUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(240_000),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+      const text = data.choices?.[0]?.message?.content ?? '';
+      say(`${label}: ${text.replace(/\s+/g, ' ').slice(0, 220)}`);
+      return text;
+    }
+    const body = (await res.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 500);
+    const msg = `llm http ${res.status} (${String(payload.model)})${body ? `: ${body}` : ''}`;
+    if (res.status >= 500 && attempt === 1) {
+      say(`${label}: ${msg} - retrying in ${LLM_RETRY_DELAY_MS / 1000}s`);
+      await new Promise((r) => setTimeout(r, LLM_RETRY_DELAY_MS));
+      continue;
+    }
+    throw new Error(msg);
+  }
+}
+
 export async function askLocalModel(
   system: string,
   user: string,
@@ -397,30 +429,20 @@ export async function askLocalModel(
   temperature = 0.8,
   minP?: number,
 ): Promise<string> {
-  const res = await fetch(`${CONFIG.llmUrl}/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: modelFor(label),
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: user },
-      ],
-      max_tokens: maxTokens,
-      temperature,
-      // thinking models (Qwen3) spend the whole small token budget on hidden reasoning
-      chat_template_kwargs: { enable_thinking: false },
-      // llama.cpp: drop tokens under minP x the top token's probability, so a
-      // hot temperature stays wild without turning into word salad
-      ...(minP !== undefined && { min_p: minP }),
-    }),
-    signal: AbortSignal.timeout(240_000),
+  return postChat(label, {
+    model: modelFor(label),
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ],
+    max_tokens: maxTokens,
+    temperature,
+    // thinking models (Qwen3) spend the whole small token budget on hidden reasoning
+    chat_template_kwargs: { enable_thinking: false },
+    // llama.cpp: drop tokens under minP x the top token's probability, so a
+    // hot temperature stays wild without turning into word salad
+    ...(minP !== undefined && { min_p: minP }),
   });
-  if (!res.ok) throw new Error(`llm http ${res.status}`);
-  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-  const text = data.choices?.[0]?.message?.content ?? '';
-  say(`${label}: ${text.replace(/\s+/g, ' ').slice(0, 220)}`);
-  return text;
 }
 
 export interface ChatTurn {
@@ -435,23 +457,13 @@ export async function chatLocalModel(
   maxTokens = 200,
   temperature = 0.3,
 ): Promise<string> {
-  const res = await fetch(`${CONFIG.llmUrl}/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: modelFor(label),
-      messages,
-      max_tokens: maxTokens,
-      temperature,
-      chat_template_kwargs: { enable_thinking: false },
-    }),
-    signal: AbortSignal.timeout(240_000),
+  return postChat(label, {
+    model: modelFor(label),
+    messages,
+    max_tokens: maxTokens,
+    temperature,
+    chat_template_kwargs: { enable_thinking: false },
   });
-  if (!res.ok) throw new Error(`llm http ${res.status}`);
-  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-  const text = data.choices?.[0]?.message?.content ?? '';
-  say(`${label}: ${text.replace(/\s+/g, ' ').slice(0, 220)}`);
-  return text;
 }
 
 // ---------------------------------------------------------------------------

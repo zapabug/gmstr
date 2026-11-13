@@ -149,7 +149,7 @@ Jester's only part in gmstr is the key that signs the Blossom upload.
 | Env | Default | Meaning |
 | --- | --- | --- |
 | `GMSTR_SOURCE_NPUB` | TugaJoe (`joe@pleb.world`) | whose web of trust to read |
-| `GMSTR_RELAYS` | primal, nos.lol, einundzwanzig, damus | relays to read/publish on |
+| `GMSTR_RELAYS` | primal, nos.lol, nostr.mom | relays to read/publish on |
 | `GMSTR_PUBLISH_AS` | TugaJoe | identity the bunker must sign the note as |
 | `GMSTR_BUNKER_FILE` | `~/.config/gmstr/bunker.json` | the pairing |
 | `GMSTR_BUNKER_TIMEOUT_S` | 120 | how long to wait for the bunker |
