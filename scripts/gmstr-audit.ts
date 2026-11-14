@@ -3,7 +3,7 @@
  *
  * One job: check the analyst's report against the notes it was written from
  * and cut whatever the notes do not support. The analyst may be a wilder model
- * (Revenant); the auditor is the careful one (llmModel, Mistral). It never
+ * (Qwen3); the auditor is the careful one (llmModel, Mistral). It never
  * sees the image or the jokes, only the notes and the report.
  *
  *   pnpm exec tsx scripts/gmstr-audit.ts --mode gm --report=<report.md> --notes=<notes.txt>

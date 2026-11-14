@@ -8,7 +8,7 @@
  * Every setup replays the same frozen relay data (compare/snapshot-*.json,
  * filled by the first run), so differences are the models and the steps.
  *
- *   pnpm exec tsx scripts/gmstr-compare.ts --presets=mistral-only,split,revenant-audited
+ *   pnpm exec tsx scripts/gmstr-compare.ts --presets=mistral-only,split,qwen-audited
  *   --relay=wss://nostr.mom --latest=40   the latest 40 notes of one relay
  *   --keep                                rerun only these, keep the other results
  */
@@ -22,7 +22,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (k: string) => process.argv.find((a) => a.startsWith(`--${k}=`))?.slice(k.length + 3) ?? '';
 
 const MISTRAL = 'Ministral-3-8B-Instruct-2512-Q4_K_M';
-const REVENANT = 'grok-oss-Revenant-8B.i1-Q4_K_M';
+const QWEN = 'mlabonne_Qwen3-8B-abliterated-Q4_K_M';
 
 // env per setup; unset step models fall back to the defaults in gmstr-core.ts
 const PRESETS: Record<string, { label: string; env: Record<string, string> }> = {
@@ -31,9 +31,9 @@ const PRESETS: Record<string, { label: string; env: Record<string, string> }> = 
   // same notes, same seed, only the image prompt builder differs
   'prompt-v1': { label: 'P1 · one-call image prompt', env: { GMSTR_PROMPT_PASSES: '1', CONFYCTL_SEED: '12345' } },
   'prompt-v2': { label: 'P2 · two-pass image prompt', env: { CONFYCTL_SEED: '12345' } },
-  'revenant-audited': {
-    label: 'C · split models, Revenant analyst + Mistral audit',
-    env: { LLM_MODEL: MISTRAL, GMSTR_MODEL_ANALYST: REVENANT, GMSTR_AUDIT: '1' },
+  'qwen-audited': {
+    label: 'C · split models, Qwen3 analyst + Mistral audit',
+    env: { LLM_MODEL: MISTRAL, GMSTR_MODEL_ANALYST: QWEN, GMSTR_AUDIT: '1' },
   },
 };
 

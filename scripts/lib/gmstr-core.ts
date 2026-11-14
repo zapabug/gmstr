@@ -42,11 +42,13 @@ export const CONFIG = {
   llmUrl: process.env.LLM_URL ?? 'http://127.0.0.1:8081/v1',
   llmModel: process.env.LLM_MODEL ?? 'Ministral-3-8B-Instruct-2512-Q4_K_M',
   // One model per step (the card holds one at a time, so a step change is a
-  // model swap). Analyst and judge stay on llmModel; the jokes come from
-  // Apollyon, the scene prompt from Revenant. GMSTR_SINGLE_MODEL=1 ignores
-  // the split so one model can be run end to end (the comparison does this).
-  modelVoice: process.env.GMSTR_MODEL_VOICE ?? 'grok-oss-Apollyon-8B-heretic.i1-Q4_K_M',
-  modelPrompt: process.env.GMSTR_MODEL_PROMPT ?? 'grok-oss-Revenant-8B.i1-Q4_K_M',
+  // model swap). Analyst, audit and judge stay on llmModel (Mistral). The post
+  // text (the jokes) comes from Qwen3: grok was too mean, not Jester-like. The
+  // scene prompt for the image comes from grok (Apollyon; Revenant was removed
+  // 2026-11-14). GMSTR_SINGLE_MODEL=1 ignores the split so one model can be run
+  // end to end (the comparison does this).
+  modelVoice: process.env.GMSTR_MODEL_VOICE ?? 'mlabonne_Qwen3-8B-abliterated-Q4_K_M',
+  modelPrompt: process.env.GMSTR_MODEL_PROMPT ?? 'grok-oss-Apollyon-8B-heretic.i1-Q4_K_M',
   // the analyst writes the report; the audit (always llmModel) checks it
   modelAnalyst: process.env.GMSTR_MODEL_ANALYST ?? process.env.LLM_MODEL ?? 'Ministral-3-8B-Instruct-2512-Q4_K_M',
   confyctl: process.env.CONFYCTL ?? join(homedir(), '.local/bin/confyctl'),
@@ -54,6 +56,9 @@ export const CONFIG = {
   stateFile: process.env.GMSTR_STATE ?? join(homedir(), '.dumclaw/gmstr_state.json'),
   // where confyctl saves renders (ComfyUI's --output-directory, see confy/start-comfy.sh)
   outputDir: join(homedir(), 'Pictures/ComfyUI'),
+  // the finished image of every gmstr run (real and dry), moved out of ComfyUI's
+  // output folder so ~/Pictures/ComfyUI keeps only the other renders
+  imageDir: process.env.GMSTR_IMAGE_DIR ?? join(homedir(), 'Pictures/gmstr'),
   // analyst reports and prompts: text, so they stay out of ~/Pictures
   reportDir: join(homedir(), '.dumclaw/gmstr'),
   styleBias: Number(process.env.GMSTR_STYLE_BIAS ?? 45),
@@ -178,21 +183,56 @@ export async function query(filter: Filter, ms = 9000): Promise<Event[]> {
   return out;
 }
 
+/** How long one relay may take to say "that is all I have" before we stop waiting for it. */
+const EOSE_WAIT_MS = Number(process.env.GMSTR_EOSE_WAIT_MS ?? 5000);
+
 async function fetchLive(filter: Filter, ms: number): Promise<Event[]> {
   const out: Event[] = [];
   await new Promise<void>((resolve) => {
-    const sub = pool.subscribe(CONFIG.relays, filter, {
-      maxWait: Math.max(1000, ms - 2500),
-      onevent: (e) => out.push(e),
-      oneose: () => {},
-    });
-    setTimeout(() => {
+    let done = false;
+    // Resolve as soon as every relay has sent EOSE (or the slowest has waited
+    // EOSE_WAIT_MS). This used to ignore EOSE and always sit out the full `ms`,
+    // so each of the ~26 queries of a run cost 12 s even when the relays
+    // answered in under a second: about six minutes of pure waiting per run.
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
       sub.close();
       resolve();
-    }, ms);
+    };
+    const timer = setTimeout(finish, ms);
+    const sub = pool.subscribe(CONFIG.relays, filter, {
+      maxWait: Math.max(1000, Math.min(ms - 2500, EOSE_WAIT_MS)),
+      onevent: (e) => out.push(e),
+      oneose: finish,
+    });
+    if (done) sub.close();
   });
   return out;
 }
+
+/** Run `fn` over `items`, at most `limit` at a time, results in input order. */
+export async function mapLimit<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const i = next++;
+        out[i] = await fn(items[i]);
+      }
+    }),
+  );
+  return out;
+}
+
+/** Relay queries in flight at once (relays cap open subscriptions per connection). */
+const QUERY_PARALLEL = Number(process.env.GMSTR_QUERY_PARALLEL ?? 6);
 
 // ---------------------------------------------------------------------------
 // the source's web of trust
@@ -238,16 +278,13 @@ export async function collectNotes(
   since: number,
   until: number,
 ): Promise<VisualEvent[]> {
-  const out: VisualEvent[] = [];
   const CHUNK = 100;
-  for (let i = 0; i < authors.length; i += CHUNK) {
-    const slice = authors.slice(i, i + CHUNK);
-    const events = await query(
-      { kinds: [1], authors: slice, since, until, limit: 400 },
-      12000,
-    );
-    for (const e of events) out.push(e as unknown as VisualEvent);
-  }
+  const chunks: string[][] = [];
+  for (let i = 0; i < authors.length; i += CHUNK) chunks.push(authors.slice(i, i + CHUNK));
+  const results = await mapLimit(chunks, QUERY_PARALLEL, (slice) =>
+    query({ kinds: [1], authors: slice, since, until, limit: 400 }, 12000),
+  );
+  const out: VisualEvent[] = results.flat().map((e) => e as unknown as VisualEvent);
   const byId = new Map<string, VisualEvent>();
   for (const e of out) if (!byId.has(e.id)) byId.set(e.id, e);
   return [...byId.values()].sort((a, b) => b.created_at - a.created_at);
@@ -267,16 +304,17 @@ export async function buildEngagementContext(noteIds: string[]): Promise<Engagem
   if (!noteIds.length) return context;
 
   const CHUNK = 100;
-  const events: Event[] = [];
+  const filters: Filter[] = [];
   for (let i = 0; i < noteIds.length; i += CHUNK) {
     const slice = noteIds.slice(i, i + CHUNK);
-    events.push(
-      ...(await query({ kinds: [9735], '#e': slice, limit: 400 }, 12000)),
-      ...(await query({ kinds: [6, 16], '#e': slice, limit: 400 }, 12000)),
-      ...(await query({ kinds: [7], '#e': slice, limit: 400 }, 12000)),
-      ...(await query({ kinds: [1], '#e': slice, limit: 400 }, 12000)),
+    filters.push(
+      { kinds: [9735], '#e': slice, limit: 400 },
+      { kinds: [6, 16], '#e': slice, limit: 400 },
+      { kinds: [7], '#e': slice, limit: 400 },
+      { kinds: [1], '#e': slice, limit: 400 },
     );
   }
+  const events: Event[] = (await mapLimit(filters, QUERY_PARALLEL, (f) => query(f, 12000))).flat();
 
   for (const event of events) {
     const relatedId = event.tags.find(([name]: string[]) => name === 'e')?.[1];
@@ -397,11 +435,17 @@ const LLM_RETRY_DELAY_MS = 15_000;
  * body is kept in the error, so a failed run says why instead of just "500".
  */
 async function postChat(label: string, payload: Record<string, unknown>): Promise<string> {
+  // A note cut in the middle of an emoji leaves half a surrogate pair. JSON.stringify
+  // writes it as a lone \ud83d escape and llama.cpp's strict parser answers 500
+  // "invalid string: surrogate U+D800..U+DBFF must be followed by ..." - that took
+  // both the 2026-11-13 22:30 and 2026-11-14 07:30 reports down. toWellFormed()
+  // turns any lone surrogate into U+FFFD, so the body is always valid.
+  const body = JSON.stringify(payload, (_k, v) => (typeof v === 'string' ? v.toWellFormed() : v));
   for (let attempt = 1; ; attempt++) {
     const res = await fetch(`${CONFIG.llmUrl}/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body,
       signal: AbortSignal.timeout(240_000),
     });
     if (res.ok) {
@@ -410,8 +454,8 @@ async function postChat(label: string, payload: Record<string, unknown>): Promis
       say(`${label}: ${text.replace(/\s+/g, ' ').slice(0, 220)}`);
       return text;
     }
-    const body = (await res.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 500);
-    const msg = `llm http ${res.status} (${String(payload.model)})${body ? `: ${body}` : ''}`;
+    const errBody = (await res.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 500);
+    const msg = `llm http ${res.status} (${String(payload.model)})${errBody ? `: ${errBody}` : ''}`;
     if (res.status >= 500 && attempt === 1) {
       say(`${label}: ${msg} - retrying in ${LLM_RETRY_DELAY_MS / 1000}s`);
       await new Promise((r) => setTimeout(r, LLM_RETRY_DELAY_MS));

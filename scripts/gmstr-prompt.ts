@@ -25,6 +25,7 @@ import { join } from 'node:path';
 
 import { contextFor } from './lib/gmstr-context';
 import { CONFIG, askLocalModel, parseMode, say, shutdown } from './lib/gmstr-core';
+import { NO_OTHER_TEXT, withTextTricks } from './lib/gmstr-text';
 
 const MODE = parseMode();
 
@@ -107,12 +108,23 @@ const RENDER_SYSTEM = [
 const wordCount = (t: string) => t.split(/\s+/).filter(Boolean).length;
 
 function tidyPrompt(t: string): string {
-  return t
+  // a short double-quoted text is lettering the prompt asks for: it keeps its quotes
+  // (the explicit-text tricks in gmstr-text.ts need them); every other quote goes
+  const kept: string[] = [];
+  const marked = t.replace(/[“”]/g, '"').replace(/"([^"\n]{1,24})"/g, (_m, inner: string) => {
+    if (/^[A-Za-z0-9 !?'-]+$/.test(inner) && wordCount(inner) <= 3) {
+      kept.push(inner.trim());
+      return `@@TXT${kept.length - 1}@@`;
+    }
+    return inner;
+  });
+  return marked
     .replace(/^\s*[*_#>-]+\s*/gm, '')
     .replace(/[*_`"'“”]/g, '')
     // the model likes to restate the ban; the code appends it once
     .replace(/,?\s*(with\s+)?no (text|logos?|letters|words|writing|numbers|captions|watermarks)(,?\s*(no|and)\s+\w+)*\.?/gi, '')
     .replace(/\s+/g, ' ')
+    .replace(/@@TXT(\d+)@@/g, (_m, i: string) => `"${kept[Number(i)]}"`)
     .trim();
 }
 
@@ -263,7 +275,15 @@ async function main() {
   }
   // Flux has no negative prompt, so the ban has to be in the positive text.
   // 'signage' is deliberately not in it: signs in a scene are fine.
-  prompt = `${prompt} ${NO_TEXT}`;
+  // When the prompt does ask for a short text, it gets the lettering tricks and the tail
+  // turns into "no OTHER text" so the two do not contradict each other.
+  const lettered = withTextTricks(prompt);
+  if (lettered) {
+    say(`explicit text in the prompt: "${lettered.text}" - lettering tricks added`);
+    prompt = `${lettered.prompt} ${NO_OTHER_TEXT}`;
+  } else {
+    prompt = `${prompt} ${NO_TEXT}`;
+  }
 
   await mkdir(CONFIG.reportDir, { recursive: true });
   const path = join(CONFIG.reportDir, `gmstr-${MODE}-${Date.now()}-prompt.txt`);

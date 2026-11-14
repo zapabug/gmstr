@@ -73,8 +73,8 @@ model is a swap of about 20s. Defaults in `gmstr-core.ts`, overridable by env:
 | Step | Default | Env |
 |---|---|---|
 | analyst, audit, judge | `LLM_MODEL` (Ministral) | `GMSTR_MODEL_ANALYST` |
-| image prompt | Revenant | `GMSTR_MODEL_PROMPT` |
-| jokes | Apollyon | `GMSTR_MODEL_VOICE` |
+| image prompt | Apollyon (grok) | `GMSTR_MODEL_PROMPT` |
+| jokes (post text) | Qwen3-8B-abliterated (grok was too mean) | `GMSTR_MODEL_VOICE` |
 
 `GMSTR_SINGLE_MODEL=1` ignores the split and runs everything on `LLM_MODEL`.
 Thinking is switched off on every call (Qwen3-style models otherwise spend the
@@ -86,10 +86,31 @@ whole token budget on hidden reasoning).
   window and takes the 40 newest notes of that relay.
 - `GMSTR_SNAPSHOT=<file>` freezes every relay answer on the first run and
   replays it afterwards, so setups are compared on exactly the same notes.
-- `scripts/gmstr-compare.ts --presets=mistral-only,split,revenant-audited`
+- `scripts/gmstr-compare.ts --presets=mistral-only,split,qwen-audited`
   runs the whole dry run once per setup; `compare/index.html` cycles through
   the results (summary, jokes, image, similarity). `compare/data*.js`, the
   snapshots and the images are local and not committed.
+
+## Where the image goes
+
+Every run's image (real and dry) is moved out of ComfyUI's output folder into
+`~/Pictures/gmstr/` as `gmstr-<mode>-<unix ms>.png` (`-dry` added for dry runs),
+so `~/Pictures/ComfyUI` keeps only other renders. `GMSTR_IMAGE_DIR` changes the
+folder. The run only takes an image written since it started: no fresh render
+means the run fails, it never posts an older picture. Reports, prompts and voice
+text stay in `~/.dumclaw/gmstr`.
+
+## Text in the image
+
+The scene and render prompts are told to keep text out, and the plain tail says
+"no text, no letters, no words ..." (Flux has no negative prompt). If a short text
+still gets in (a quoted phrase, or a Capitalised word after a cue such as "letters",
+"reads", "labelled"), `scripts/lib/gmstr-text.ts` rewrites it the way Flux can spell
+it: the text quoted in capitals, spelled out letter by letter, large, bold, flat and
+facing the camera, and the tail changes to "no OTHER text". Prompts without lettering
+keep the plain tail. Checked 2026-11-14 on 6 seeds of the "Reserve" chest prompt:
+zapa saw all 6 with the right spelling. Tesseract read none of them, so OCR is not a
+usable check here; judge by eye. Tweaks come later.
 
 ## Running it
 

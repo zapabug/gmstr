@@ -97,7 +97,7 @@ async function main() {
   // The notes the model reads: the top rated ones, with their engagement.
   const sample = mix.ranked.slice(0, CONFIG.maxNotesForLlm).map((l, i) => {
     const note = notes.find((n) => n.id === l.id);
-    const text = (note?.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 240);
+    const text = (note?.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 240).replace(/[\uD800-\uDBFF]$/, ''); // never end on half an emoji
     return (
       `${i + 1}. [zaps ${l.zaps} (${l.zapsCount} zaps), replies ${l.replies}, ` +
       `reposts ${l.reposts}, reactions ${l.reactions}, tone ${l.sentiment}] ${text}`

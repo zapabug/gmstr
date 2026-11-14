@@ -18,7 +18,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { readdir, stat } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, stat, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -175,6 +175,7 @@ async function main() {
   // One confyctl session for the whole run: ComfyUI comes up once, holds the
   // model, renders, and goes back down. The LLM is released for the duration
   // and restored at the end - never both on the card at once.
+  const renderStart = Date.now();
   const session = await run(CONFIG.confyctl, [
     'session',
     'start',
@@ -184,8 +185,9 @@ async function main() {
   process.stdout.write(session.out);
   if (session.code !== 0) throw new Error('confyctl session failed');
 
-  const imagePath = await newestImage();
-  if (!imagePath) throw new Error('no image produced');
+  const rendered = await newestImage(renderStart);
+  if (!rendered) throw new Error('no image produced');
+  const imagePath = await keepRunImage(rendered, renderStart);
   say(`image: ${imagePath}`);
 
   if (dryRun) {
@@ -256,7 +258,10 @@ function sourceHex(): string {
   return hexOf(CONFIG.sourceNpub);
 }
 
-async function newestImage(): Promise<string | null> {
+/** The newest render in ComfyUI's output folder, written since `since` (ms).
+ *  An older image is never taken: a render that did not happen must fail the run,
+ *  not post yesterday's picture. */
+async function newestImage(since: number): Promise<string | null> {
   const files = await readdir(CONFIG.outputDir);
   const pngs = files
     .filter((f) => f.endsWith('.png') && !f.startsWith('gmstr-'))
@@ -264,7 +269,24 @@ async function newestImage(): Promise<string | null> {
   if (!pngs.length) return null;
   const stats = await Promise.all(pngs.map(async (f) => ({ f, m: await stat(f) })));
   stats.sort((a, b) => b.m.mtimeMs - a.m.mtimeMs);
-  return stats[0].f;
+  return stats[0].m.mtimeMs >= since - 2000 ? stats[0].f : null;
+}
+
+/** Move the run's image into the gmstr-only folder (CONFIG.imageDir) as
+ *  gmstr-<mode>-<time>[-dry].png, so ComfyUI's output folder stays clean.
+ *  If the move fails the image stays where it is and the run carries on with it. */
+async function keepRunImage(from: string, at: number): Promise<string> {
+  const name = `gmstr-${MODE}-${at}${dryRun ? '-dry' : ''}.png`;
+  const to = join(CONFIG.imageDir, name);
+  try {
+    await mkdir(CONFIG.imageDir, { recursive: true });
+    await copyFile(from, to);
+    await unlink(from);
+    return to;
+  } catch (e) {
+    say(`could not move the image to ${CONFIG.imageDir}: ${String(e).slice(0, 160)}`);
+    return from;
+  }
 }
 
 main().catch((e) => {
