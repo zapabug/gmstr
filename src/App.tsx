@@ -37,7 +37,7 @@ const defaultConfig: AppConfig = {
     relays: [
       { url: 'wss://relay.ditto.pub', read: true, write: true },
       { url: 'wss://relay.primal.net', read: true, write: true },
-      { url: 'wss://relay.damus.io', read: true, write: true },
+      { url: 'wss://relay.snort.social', read: true, write: true },
     ],
     updatedAt: 0,
   },
