@@ -37,7 +37,7 @@ export const CONFIG = {
   sourceNpub: process.env.GMSTR_SOURCE_NPUB ?? DEFAULT_SOURCE,
   relays: (
     process.env.GMSTR_RELAYS ??
-    'wss://relay.primal.net,wss://offchain.pub,wss://nostr.bitcoiner.social'
+    'wss://relay.primal.net,wss://relay.snort.social,wss://offchain.pub'
   ).split(','),
   llmUrl: process.env.LLM_URL ?? 'http://127.0.0.1:8081/v1',
   llmModel: process.env.LLM_MODEL ?? 'Ministral-3-8B-Instruct-2512-Q4_K_M',
